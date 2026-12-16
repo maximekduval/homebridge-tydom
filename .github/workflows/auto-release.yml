@@ -1,0 +1,179 @@
+name: Auto release
+
+# Releases a new version by itself once its bump lands on main: it creates
+# the tag vX.Y.Z, then starts the Release workflow (stages the package on npm)
+# and the Release notes workflow (creates the GitHub release with the matching
+# CHANGELOG.md section). Nothing becomes public until a maintainer approves the
+# staged version with 2FA on npmjs.com, so that approval is the only manual step.
+#
+# A version is released when package.json holds a version that has no tag yet.
+# A push that leaves the version alone (a lockfile fix, a dev dependency) does
+# nothing.
+#
+# Why Release and Release notes are started from here and not by the tag: a tag
+# or a release created with the default token does not trigger other workflows,
+# except workflow_dispatch. No personal access token is stored in GitHub for it.
+#
+# On a pull request, and when started by hand with dry_run, it only reports what
+# it would do and creates nothing. The report is in the summary of the run.
+
+on:
+  push:
+    branches: [main]
+    paths: [package.json]
+  pull_request:
+    paths:
+      - package.json
+      - CHANGELOG.md
+      - .github/workflows/auto-release.yml
+      - .github/workflows/release.yml
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Only report what would be released, create nothing
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+# Two pushes never release at the same time.
+concurrency:
+  group: auto-release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Check what would be released
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      tag: ${{ steps.plan.outputs.tag }}
+      latest: ${{ steps.plan.outputs.latest }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      DRY_RUN: ${{ github.event_name == 'pull_request' || inputs.dry_run }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Work out the version to release
+        id: plan
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          tag="v${version}"
+
+          # 0: the tag exists, 2: it does not, anything else is a real error.
+          status=0
+          git ls-remote --exit-code --tags "https://github.com/${GITHUB_REPOSITORY}.git" "refs/tags/${tag}" > /dev/null || status=$?
+          case "${status}" in
+            0) release=false ;;
+            2) release=true ;;
+            *)
+              echo "::error::Could not list the tags of ${GITHUB_REPOSITORY} (git exited with ${status})."
+              exit 1
+              ;;
+          esac
+
+          latest=false
+          if [ "${release}" = true ]; then
+            # npm test already refuses a version without a changelog section;
+            # check it here too, because the notes come from that section.
+            if ! node scripts/changelog-section.mjs "${version}" > /dev/null; then
+              echo "::error::CHANGELOG.md has no usable section for ${version}, so ${tag} is not released."
+              exit 1
+            fi
+            # Only the newest version takes the "latest" label on GitHub.
+            newest="$( { gh release list --limit 100 --json tagName --jq '.[].tagName'; echo "${tag}"; } \
+              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
+            if [ "${newest}" = "${tag}" ]; then
+              latest=true
+            fi
+          fi
+
+          {
+            echo "tag=${tag}"
+            echo "release=${release}"
+            echo "latest=${latest}"
+          } >> "${GITHUB_OUTPUT}"
+
+          {
+            if [ "${release}" != true ]; then
+              echo "### Nothing to release"
+              echo
+              echo "\`${tag}\` already exists, so the version in package.json is already released."
+            elif [ "${DRY_RUN}" = true ]; then
+              echo "### \`${tag}\` would be released"
+              echo
+              echo "Dry run: nothing is created. Once this is on main, **Auto release** tags \`${tag}\`, stages it on npm and creates the GitHub release (latest: ${latest})."
+            else
+              echo "### \`${tag}\` is not released yet"
+              echo
+              echo "The next job tags it and starts the release (latest: ${latest})."
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+  release:
+    name: Tag and start the release
+    needs: plan
+    if: needs.plan.outputs.release == 'true' && github.event_name != 'pull_request' && !inputs.dry_run
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: write
+      checks: read # lets `gh run watch` read the annotations of a failed run
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      LATEST: ${{ needs.plan.outputs.latest }}
+    steps:
+      - name: Check this runs on main
+        run: |
+          if [ "${GITHUB_REF_NAME}" != "main" ]; then
+            echo "::error::A release is made from main only, not from ${GITHUB_REF_NAME}."
+            exit 1
+          fi
+
+      - name: Create the tag
+        run: gh api "repos/${GH_REPO}/git/refs" -f ref="refs/tags/${TAG}" -f sha="${GITHUB_SHA}" > /dev/null
+
+      # Both have a workflow_dispatch trigger for this purpose. Release runs on
+      # the tag, so it stages exactly the tagged commit.
+      - name: Start the Release workflow
+        run: gh workflow run release.yml --ref "${TAG}"
+
+      - name: Start the Release notes workflow
+        run: gh workflow run release-notes.yml -f tag="${TAG}" -f latest="${LATEST}"
+
+      - name: Wait for the Release workflow
+        run: |
+          run_id=""
+          for _ in $(seq 1 24); do
+            # The run on the tag has the tagged commit as its head, newest first.
+            run_id="$(gh run list --workflow release.yml --event workflow_dispatch --limit 10 --json databaseId,headSha --jq "[.[] | select(.headSha == \"${GITHUB_SHA}\")][0].databaseId // empty")"
+            if [ -n "${run_id}" ]; then
+              break
+            fi
+            sleep 5
+          done
+          if [ -z "${run_id}" ]; then
+            echo "::error::The Release workflow did not start for ${TAG}. Start it from the Actions tab on the tag ${TAG}."
+            exit 1
+          fi
+          # A failure shows up here, so it does not go unnoticed. The tag stays:
+          # after fixing the cause, re-run the failed Release run.
+          gh run watch "${run_id}" --exit-status
+          {
+            echo "### \`${TAG}\` is tagged and staged on npm"
+            echo
+            echo "Release run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${run_id}"
+            echo
+            echo "It is not public yet: approve the staged version with 2FA on npmjs.com (package > Staged Packages), as explained in the summary of that run."
+          } >> "${GITHUB_STEP_SUMMARY}"

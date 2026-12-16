@@ -13,6 +13,11 @@ name: Release
 on:
   push:
     tags: ['v*.*.*']
+  # Started by the Auto release workflow on the tag it has just created: a tag
+  # created with the default token does not trigger the push above. Run on a
+  # branch, it fails at the first check, which wants a tag that matches
+  # package.json.
+  workflow_dispatch:
 
 permissions:
   contents: read
