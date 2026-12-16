@@ -5,6 +5,13 @@ Changes of `homebridge-tydom-mk`, the fork of
 history of the versions before the fork is in the
 [upstream changelog](https://github.com/mgcrea/homebridge-tydom/blob/main/CHANGELOG.md).
 
+## 1.1.3
+
+- Bumped `ws`, a dependency of `tydom-client`, to fix a high severity denial
+  of service advisory ([GHSA-37g9-w4hg-h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr)):
+  unbounded automatic pong responses could exhaust memory. No source change
+  was needed.
+
 ## 1.1.2
 
 - Tydom reconnects with a fresh client if the socket closes or a request times
