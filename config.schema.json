@@ -17,7 +17,13 @@
       "localHostname": {
         "title": "Local address",
         "type": "string",
-        "description": "Your gateway's IP address on the LAN, e.g. `192.168.1.42` (give it a fixed address in your router). The plugin then uses both ways in and moves to the other when one cannot be reached, so it keeps working when Delta Dore's relay is down. The gateway's certificate is remembered and trusted for this address only; `NODE_TLS_REJECT_UNAUTHORIZED` is not needed."
+        "description": "Your gateway's IP address on the LAN, e.g. `192.168.1.42` (give it a fixed address in your router). Needs the gateway certificate below. The plugin then uses both ways in and moves to the other when one cannot be reached, so it keeps working when Delta Dore's relay is down."
+      },
+      "localCertificate": {
+        "title": "Gateway certificate",
+        "type": "string",
+        "x-schema-form": { "type": "textarea" },
+        "description": "The certificate your gateway serves, the whole block from `-----BEGIN CERTIFICATE-----` to `-----END CERTIFICATE-----`. Get it on your network with `openssl s_client -connect 192.168.1.42:443 </dev/null 2>/dev/null | openssl x509` (use your gateway's address). Only this certificate is accepted for the local address; `NODE_TLS_REJECT_UNAUTHORIZED` is not needed."
       },
       "preferLocal": {
         "title": "Try the local address first",
@@ -140,7 +146,7 @@
     {
       "type": "fieldset",
       "title": "Connection",
-      "items": ["hostname", "localHostname", "preferLocal", "username", "email", "password"]
+      "items": ["hostname", "localHostname", "localCertificate", "preferLocal", "username", "email", "password"]
     },
     {
       "type": "fieldset",

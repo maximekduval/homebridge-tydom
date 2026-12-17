@@ -4,6 +4,7 @@ import type { DeviceSettings } from "./api/discovery.js";
 import type { Webhook } from "./helpers/webhook.js";
 import type { Locale } from "./i18n/index.js";
 import { decode } from "./util/hash.js";
+import { parseGatewayCertificate, type PinnedCertificate } from "./util/local-gateway.js";
 
 /**
  * A configuration problem the user has to fix.
@@ -32,6 +33,12 @@ export type TydomConfig = {
    * install — and nothing changes.
    */
   localHostname: string | undefined;
+  /**
+   * The gateway's certificate, pasted by the user, that the local address is
+   * held to. Required with `localHostname`: without it the local address is
+   * ignored, so nothing is ever trusted without the user saying so.
+   */
+  localCertificate: PinnedCertificate | undefined;
   /**
    * Which of the two ways in is tried first when both are configured.
    *
@@ -256,6 +263,30 @@ export const parseConfig = (config: PlatformConfig, env: ConfigEnv = process.env
     warn(`Ignoring "localHostname": it is the same address as "hostname".`);
     localHostname = undefined;
   }
+  // The local address is only used with the certificate it must present,
+  // given by the user: the plugin never trusts one it read on its own.
+  let localCertificate: PinnedCertificate | undefined;
+  if (localHostname) {
+    const pasted = asString(config["localCertificate"]);
+    const command = `openssl s_client -connect ${localHostname}:443 </dev/null 2>/dev/null | openssl x509`;
+    if (!pasted) {
+      warn(
+        `Ignoring "localHostname": "localCertificate" is missing. Paste the gateway's ` +
+          `certificate there, as printed by: ${command}`,
+      );
+      localHostname = undefined;
+    } else {
+      try {
+        localCertificate = parseGatewayCertificate(pasted);
+      } catch (err) {
+        warn(
+          `Ignoring "localHostname": "localCertificate" is not a valid certificate ` +
+            `(${err instanceof Error ? err.message : String(err)}). Paste the output of: ${command}`,
+        );
+        localHostname = undefined;
+      }
+    }
+  }
 
   const localeCandidate = asString(env.HOMEBRIDGE_TYDOM_LOCALE) || asString(config["locale"]);
   const locale: TydomLocale = localeCandidate === "en" ? "en" : "fr";
@@ -274,6 +305,7 @@ export const parseConfig = (config: PlatformConfig, env: ConfigEnv = process.env
   return {
     hostname,
     localHostname,
+    localCertificate,
     preferLocal: asBoolean(config["preferLocal"], true),
     username,
     password,

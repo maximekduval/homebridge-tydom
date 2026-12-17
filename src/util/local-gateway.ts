@@ -1,7 +1,5 @@
-import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { randomBytes, X509Certificate } from "node:crypto";
 import https from "node:https";
-import { dirname } from "node:path";
 import tls from "node:tls";
 
 /**
@@ -14,8 +12,9 @@ import tls from "node:tls";
  *   normal TLS verification can never succeed. The usual advice is
  *   `NODE_TLS_REJECT_UNAUTHORIZED=0`, which switches verification off for the
  *   whole Homebridge process, every other plugin and cloud account included.
- *   Here the certificate is read once, remembered, and trusted for that one
- *   address only: anything else presenting itself as the gateway is refused.
+ *   Here the user gives the gateway's certificate in the config, and it is
+ *   trusted for that one address only: anything else presenting itself as the
+ *   gateway is refused. Nothing is ever accepted without being verified.
  *   Node's own verification stays on: the certificate is the only CA, its
  *   dates are checked, and the host name check is replaced by a comparison of
  *   its SHA-256 fingerprint (the certificate carries no host name).
@@ -24,7 +23,7 @@ import tls from "node:tls";
  *   upgrade headers, with the 401 and the Digest challenge the login is after.
  */
 
-/** A certificate the plugin agreed to trust for one gateway address. */
+/** The certificate the config trusts for the gateway's address. */
 export type PinnedCertificate = {
   /** SHA-256 of the DER certificate, as colon-separated hex. */
   fingerprint: string;
@@ -84,15 +83,16 @@ export const isCertificateOutOfDate = (err: unknown): boolean =>
  *
  * Either the gateway's firmware replaced its certificate, or something else on
  * the network is answering for it. The plugin cannot tell which, so it refuses
- * and says how to accept the new one.
+ * and says how to trust the new one.
  */
 export class LocalCertificateError extends Error {
   override readonly name: string = "LocalCertificateError";
-  constructor(host: string, forgetHint: string) {
+  constructor(host: string) {
     super(
-      `The gateway at ${host} no longer presents the certificate trusted for it. ` +
-        `If its firmware was updated or the box was replaced, ${forgetHint}; ` +
-        `otherwise something else on your network is answering for it.`,
+      `The gateway at ${host} does not present the certificate in "localCertificate". ` +
+        `If its firmware was updated or the box was replaced, paste its new certificate ` +
+        `there (see "Connecting locally" in the README); otherwise something else on ` +
+        `your network is answering for it. The relay is used meanwhile.`,
     );
   }
 }
@@ -107,7 +107,7 @@ export class LocalCertificateError extends Error {
 export class LocalCertificateOutOfDateError extends LocalCertificateError {
   override readonly name: string = "LocalCertificateOutOfDateError";
   constructor(host: string) {
-    super(host, "");
+    super(host);
     this.message =
       `The certificate of the gateway at ${host} is outside its validity dates ` +
       `(check the box's clock and firmware). The local address is not used until ` +
@@ -115,43 +115,28 @@ export class LocalCertificateOutOfDateError extends LocalCertificateError {
   }
 }
 
-const toPem = (der: Buffer): string =>
-  `-----BEGIN CERTIFICATE-----\n${(der.toString("base64").match(/.{1,64}/g) ?? []).join("\n")}\n-----END CERTIFICATE-----\n`;
-
-const fingerprintOf = (der: Buffer): string =>
-  (createHash("sha256").update(der).digest("hex").toUpperCase().match(/../g) ?? []).join(":");
-
 /**
- * Read the certificate the gateway presents.
+ * Read the certificate the user pasted as `localCertificate`.
  *
- * Only the TLS handshake takes place, nothing is sent, so there is nothing to
- * leak to a peer that is not the gateway. Called once per address: the result
- * is what every later connection is held to.
+ * Accepts the PEM block as `openssl` prints it, with real line breaks or `\n`
+ * escapes (a one-line JSON value). Throws when it is not a certificate.
  */
-export const fetchGatewayCertificate = (
-  host: string,
-  { port = 443, timeoutMs = 8_000 }: { port?: number; timeoutMs?: number } = {},
-): Promise<PinnedCertificate> =>
-  new Promise((resolve, reject) => {
-    const socket = tls.connect({ host, port, rejectUnauthorized: false }, () => {
-      const der = socket.getPeerCertificate(true).raw;
-      socket.destroy();
-      if (!der || der.length === 0) {
-        reject(new Error(`The gateway at ${host} did not present a certificate`));
-        return;
-      }
-      resolve({ fingerprint: fingerprintOf(der), pem: toPem(der) });
-    });
-    socket.setTimeout(timeoutMs, () => {
-      socket.destroy();
-      reject(
-        new Error(
-          `The gateway at ${host} did not answer the TLS handshake in ${timeoutMs / 1000}s`,
-        ),
-      );
-    });
-    socket.on("error", reject);
-  });
+export const parseGatewayCertificate = (text: string): PinnedCertificate => {
+  const pem = text.replace(/\\n/g, "\n").trim();
+  if (!pem.includes("-----BEGIN CERTIFICATE-----")) {
+    throw new Error("expected a PEM certificate starting with -----BEGIN CERTIFICATE-----");
+  }
+  let certificate: X509Certificate;
+  try {
+    certificate = new X509Certificate(pem);
+  } catch (err) {
+    throw new Error(
+      `the certificate could not be read (${err instanceof Error ? err.message : String(err)})`,
+      { cause: err },
+    );
+  }
+  return { fingerprint: certificate.fingerprint256, pem: certificate.toString() };
+};
 
 /**
  * TLS options that hold a connection to `certificate`, and to it alone.
@@ -216,19 +201,6 @@ export const pinHost = (host: string, certificate: PinnedCertificate): void => {
   installTlsHook();
 };
 
-/**
- * Point an existing pin at another certificate without taking a new hold, for
- * a controller that re-reads the certificate of an address it already pinned.
- */
-export const repinHost = (host: string, certificate: PinnedCertificate): void => {
-  const current = pinnedHosts.get(host);
-  if (current) {
-    current.certificate = certificate;
-  } else {
-    pinHost(host, certificate);
-  }
-};
-
 /** Release one hold on `host`. The wrapper stays, and does nothing for it once none are left. */
 export const unpinHost = (host: string): void => {
   const current = pinnedHosts.get(host);
@@ -241,64 +213,6 @@ export const unpinHost = (host: string): void => {
     current.holders -= 1;
   }
 };
-
-/**
- * Where a gateway's trusted certificate is kept between restarts.
- *
- * A JSON file in Homebridge's persist directory, keyed by address. Without a
- * path (tests) nothing is stored and the certificate is re-read on each start.
- */
-export class CertificateStore {
-  constructor(private readonly path: string | undefined) {}
-
-  get location(): string | undefined {
-    return this.path;
-  }
-
-  load(host: string): PinnedCertificate | undefined {
-    const entry = this.readAll().get(host);
-    return entry && typeof entry.pem === "string" && typeof entry.fingerprint === "string"
-      ? entry
-      : undefined;
-  }
-
-  save(host: string, certificate: PinnedCertificate): void {
-    if (!this.path) {
-      return;
-    }
-    const all = this.readAll();
-    all.set(host, certificate);
-    mkdirSync(dirname(this.path), { recursive: true });
-    // Written beside and renamed over: a crash mid-write leaves the previous
-    // file whole rather than one that `load` reads as empty.
-    const temporary = `${this.path}.${process.pid}.tmp`;
-    writeFileSync(temporary, `${JSON.stringify(Object.fromEntries(all), null, 2)}\n`, {
-      mode: 0o600,
-    });
-    renameSync(temporary, this.path);
-  }
-
-  /**
-   * Every remembered certificate, keyed by address.
-   *
-   * A `Map` rather than the parsed object: the address comes from the config,
-   * and an address such as `__proto__` must stay a key, never reach the
-   * object's prototype. A missing or unreadable file reads as empty.
-   */
-  private readAll(): Map<string, PinnedCertificate> {
-    if (!this.path) {
-      return new Map();
-    }
-    try {
-      const parsed: unknown = JSON.parse(readFileSync(this.path, "utf8"));
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-        ? new Map(Object.entries(parsed as Record<string, PinnedCertificate>))
-        : new Map();
-    } catch {
-      return new Map();
-    }
-  }
-}
 
 /** `realm="…", qop="auth", nonce="…"` into an object. Quoted or bare values. */
 export const parseDigestChallenge = (header: string, uri: string): DigestChallenge => {

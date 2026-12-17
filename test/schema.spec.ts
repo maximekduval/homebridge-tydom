@@ -44,6 +44,7 @@ describe("config.schema.json", () => {
       "hostname",
       "includedCategories",
       "includedDevices",
+      "localCertificate",
       "localHostname",
       "locale",
       "password",

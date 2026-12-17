@@ -46,18 +46,14 @@ import { stringifyError } from "./util/error.js";
 import { resolveGatewayPassword } from "./util/deltadore.js";
 import { maskEmail } from "./util/redact.js";
 import {
-  CertificateStore,
   fetchDigestChallenge,
-  fetchGatewayCertificate,
   installLocalLogin,
   isCertificateOutOfDate,
   isCertificateRejection,
   LocalCertificateError,
   LocalCertificateOutOfDateError,
   pinHost,
-  repinHost,
   unpinHost,
-  type PinnedCertificate,
 } from "./util/local-gateway.js";
 import type TydomClient from "tydom-client";
 import {
@@ -103,14 +99,6 @@ export const LOCAL_CONNECT_TIMEOUT_MS = 10_000;
 
 /** One way of reaching the gateway: Delta Dore's relay, or its address on the LAN. */
 export type GatewayEndpoint = { hostname: string; local: boolean };
-
-export type ControllerOptions = {
-  /**
-   * Where the certificate trusted for the local gateway is remembered.
-   * Without it the certificate is read again at every start.
-   */
-  certificatePath?: string | undefined;
-};
 
 export type ControllerUpdatePayload = {
   type: TydomAccessoryUpdateType;
@@ -209,29 +197,18 @@ export default class TydomController extends EventEmitter {
   private established = false;
   /** Logged that the preferred endpoint is being skipped, for the current outage. */
   private warnedFallback = false;
-  private readonly certificates: CertificateStore;
-  /** The certificate trusted for each local address, once read or loaded. */
-  private readonly trusted = new Map<string, PinnedCertificate>();
-  /**
-   * Certificates read on first use and not yet saved: they are only written to
-   * disk once a login through them has succeeded, so a wrong `localHostname`
-   * (the router, a NAS) does not leave its certificate trusted for that address.
-   */
-  private readonly unconfirmed = new Set<string>();
   /** Local addresses this controller holds a pin on, released by `dispose`. */
   private readonly pinned = new Set<string>();
   constructor(
     log: Logging,
     config: TydomPlatformConfig,
     clientFactory: TydomClientFactory = createTydomClient,
-    options: ControllerOptions = {},
   ) {
     super();
     this.clientFactory = clientFactory;
     this.config = config;
     this.log = log;
     this.t = createTranslator(config.locale);
-    this.certificates = new CertificateStore(options.certificatePath);
     const relay: GatewayEndpoint = { hostname: config.hostname, local: false };
     const local: GatewayEndpoint | undefined = config.localHostname
       ? { hostname: config.localHostname, local: true }
@@ -241,6 +218,11 @@ export default class TydomController extends EventEmitter {
       : config.preferLocal === false
         ? [relay, local]
         : [local, relay];
+    if (local && config.localCertificate) {
+      // Held for the controller's life, released by `dispose`.
+      pinHost(local.hostname, config.localCertificate);
+      this.pinned.add(local.hostname);
+    }
     // hostname/username/password are validated and resolved by parseConfig,
     // so there is nothing left to assert here.
     const { hostname, username, password, email } = config;
@@ -348,82 +330,21 @@ export default class TydomController extends EventEmitter {
     const { username } = this.config;
     const search = new URLSearchParams({ mac: username, appli: "1" }).toString();
     const uri = `/mediation/client?${search}`;
-    const installed = installLocalLogin(client, async (userAgent) => {
-      const certificate = await this.trustGateway(host);
+    const certificate = this.config.localCertificate;
+    if (!certificate) {
+      // parseConfig drops `localHostname` without a certificate: not reachable.
+      return false;
+    }
+    return installLocalLogin(client, async (userAgent) => {
       try {
         return await fetchDigestChallenge({ host, uri, certificate, userAgent });
       } catch (err) {
         if (isCertificateOutOfDate(err)) {
           throw new LocalCertificateOutOfDateError(host);
         }
-        throw isCertificateRejection(err) ? this.certificateChanged(host) : err;
+        throw isCertificateRejection(err) ? new LocalCertificateError(host) : err;
       }
     });
-    if (installed) {
-      // The WebSocket only opens once the gateway accepted the Digest answer:
-      // proof enough that the certificate read on first use is the gateway's.
-      client.once("connect", () => this.confirmCertificate(host));
-    }
-    return installed;
-  }
-
-  /**
-   * The certificate to hold the gateway at `host` to, read on first use.
-   *
-   * Trust on first use: the first connection records what the gateway presents
-   * and every later one is refused if it presents anything else. Remembered in
-   * Homebridge's persist directory so a restart does not start over.
-   */
-  private async trustGateway(host: string): Promise<PinnedCertificate> {
-    let certificate = this.trusted.get(host) ?? this.certificates.load(host);
-    if (!certificate) {
-      certificate = await fetchGatewayCertificate(host);
-      this.unconfirmed.add(host);
-    }
-    this.trusted.set(host, certificate);
-    if (this.pinned.has(host)) {
-      repinHost(host, certificate);
-    } else {
-      this.pinned.add(host);
-      pinHost(host, certificate);
-    }
-    return certificate;
-  }
-
-  /**
-   * Keep a certificate read on first use, now that a login through it worked.
-   *
-   * Until then it lives in memory only: a failed first attempt is read again
-   * next time rather than remembered.
-   */
-  private confirmCertificate(host: string): void {
-    const certificate = this.trusted.get(host);
-    if (this.disposed || !certificate || !this.unconfirmed.delete(host)) {
-      return;
-    }
-    try {
-      this.certificates.save(host, certificate);
-    } catch (err) {
-      this.log.warn(
-        `Could not remember the certificate of the gateway at ${styleString(host)} ` +
-          `(${stringifyError(err as Error)}); it will be read again at the next start`,
-      );
-      return;
-    }
-    this.log.info(
-      `Trusting the certificate of the gateway at ${styleString(host)} from now on ` +
-        `(SHA-256 ${certificate.fingerprint})`,
-    );
-  }
-
-  private certificateChanged(host: string): LocalCertificateError {
-    const where = this.certificates.location;
-    return new LocalCertificateError(
-      host,
-      where
-        ? `delete ${where} and restart Homebridge to trust the new one`
-        : "restart Homebridge to trust the new one",
-    );
   }
 
   private resetClient(client: TydomClient): void {

@@ -463,6 +463,8 @@ describe("reconnection", () => {
 
 const RELAY = "mediation.tydom.com";
 const LOCAL = "192.168.1.42";
+/** What parseConfig hands over with `localHostname`; never parsed by the controller. */
+const LOCAL_CERTIFICATE = { fingerprint: "AA:BB", pem: "test certificate" };
 
 /** Like `fakeClients`, but the outcome depends on which address the client was built for. */
 const fakeClientsByHost = (behaviour: (hostname: string) => "ok" | "fail" | "hang") => {
@@ -489,11 +491,13 @@ describe("local address and relay", () => {
     const local = fakeClientsByHost(() => "ok");
     createController(local.factory, {
       localHostname: LOCAL,
+      localCertificate: LOCAL_CERTIFICATE,
       preferLocal: true,
     }).controller.dispose();
     const relayFirst = fakeClientsByHost(() => "ok");
     createController(relayFirst.factory, {
       localHostname: LOCAL,
+      localCertificate: LOCAL_CERTIFICATE,
       preferLocal: false,
     }).controller.dispose();
     const relayOnly = fakeClientsByHost(() => "ok");
@@ -506,10 +510,14 @@ describe("local address and relay", () => {
 
   it("gives the local login to local clients only", () => {
     const local = fakeClientsByHost(() => "ok");
-    createController(local.factory, { localHostname: LOCAL }).controller.dispose();
+    createController(local.factory, {
+      localHostname: LOCAL,
+      localCertificate: LOCAL_CERTIFICATE,
+    }).controller.dispose();
     const relay = fakeClientsByHost(() => "ok");
     createController(relay.factory, {
       localHostname: LOCAL,
+      localCertificate: LOCAL_CERTIFICATE,
       preferLocal: false,
     }).controller.dispose();
 
@@ -528,7 +536,10 @@ describe("local address and relay", () => {
       (client as unknown as { client: unknown }).client = undefined;
       return client;
     }) as unknown as TydomClientFactory;
-    const { controller, messages } = createController(factory, { localHostname: LOCAL });
+    const { controller, messages } = createController(factory, {
+      localHostname: LOCAL,
+      localCertificate: LOCAL_CERTIFICATE,
+    });
 
     expect(hostnames).toEqual([LOCAL, RELAY]);
     expect(messages.filter((m) => m.includes("cannot be used with this version"))).toHaveLength(1);
@@ -537,7 +548,10 @@ describe("local address and relay", () => {
 
   it("moves to the relay when the first attempt on the local address fails", async () => {
     const { hostnames, factory } = fakeClientsByHost((host) => (host === LOCAL ? "fail" : "ok"));
-    const { controller, messages } = createController(factory, { localHostname: LOCAL });
+    const { controller, messages } = createController(factory, {
+      localHostname: LOCAL,
+      localCertificate: LOCAL_CERTIFICATE,
+    });
 
     await expect(controller.connect()).rejects.toThrow("ECONNREFUSED");
     await reachFirstConnectionFor(controller);
@@ -550,7 +564,10 @@ describe("local address and relay", () => {
 
   it("abandons a silent local address after ten seconds, not thirty", async () => {
     const { hostnames, factory } = fakeClientsByHost((host) => (host === LOCAL ? "hang" : "ok"));
-    const { controller } = createController(factory, { localHostname: LOCAL });
+    const { controller } = createController(factory, {
+      localHostname: LOCAL,
+      localCertificate: LOCAL_CERTIFICATE,
+    });
 
     const connecting = controller.connect().catch((err: unknown) => err);
     await vi.advanceTimersByTimeAsync(LOCAL_CONNECT_TIMEOUT_MS);
@@ -567,7 +584,10 @@ describe("local address and relay", () => {
     const { clients, hostnames, factory } = fakeClientsByHost((host) =>
       host === LOCAL ? local : "ok",
     );
-    const { controller, messages } = createController(factory, { localHostname: LOCAL });
+    const { controller, messages } = createController(factory, {
+      localHostname: LOCAL,
+      localCertificate: LOCAL_CERTIFICATE,
+    });
     await expect(controller.connect()).rejects.toThrow("ECONNREFUSED");
     await reachFirstConnectionFor(controller);
     hostnames.length = 0;
@@ -589,7 +609,10 @@ describe("local address and relay", () => {
     const { clients, hostnames, factory } = fakeClientsByHost((host) =>
       host === LOCAL ? local : "ok",
     );
-    const { controller, messages } = createController(factory, { localHostname: LOCAL });
+    const { controller, messages } = createController(factory, {
+      localHostname: LOCAL,
+      localCertificate: LOCAL_CERTIFICATE,
+    });
     await reachFirstConnectionFor(controller);
     hostnames.length = 0;
 
@@ -608,7 +631,10 @@ describe("local address and relay", () => {
   it("alternates through a long outage, warns once naming both, and recovers", async () => {
     let down = false;
     const { clients, hostnames, factory } = fakeClientsByHost(() => (down ? "fail" : "ok"));
-    const { controller, messages } = createController(factory, { localHostname: LOCAL });
+    const { controller, messages } = createController(factory, {
+      localHostname: LOCAL,
+      localCertificate: LOCAL_CERTIFICATE,
+    });
     await reachFirstConnectionFor(controller);
     hostnames.length = 0;
 

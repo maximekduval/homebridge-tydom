@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { X509Certificate } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import https from "node:https";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -9,9 +9,8 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { createClient as createTydomClient } from "tydom-client";
 import {
   CERTIFICATE_MISMATCH,
-  CertificateStore,
   fetchDigestChallenge,
-  fetchGatewayCertificate,
+  parseGatewayCertificate,
   installLocalLogin,
   isCertificateOutOfDate,
   isCertificateRejection,
@@ -138,14 +137,8 @@ describe.skipIf(!gateway || !stranger)("local gateway TLS", () => {
         .on("error", reject);
     });
 
-  it("reads the certificate the gateway presents, and fingerprints it", async () => {
-    const certificate = await fetchGatewayCertificate("127.0.0.1", { port });
-    expect(new X509Certificate(certificate.pem).fingerprint256).toBe(certificate.fingerprint);
-    expect(certificate.fingerprint).toBe(new X509Certificate(gateway!.cert).fingerprint256);
-  });
-
   it("answers the login's first step with the Digest challenge, sending no credentials", async () => {
-    const certificate = await fetchGatewayCertificate("127.0.0.1", { port });
+    const certificate = pinOf(gateway!.cert);
     const challenge = await fetchDigestChallenge({
       host: "127.0.0.1",
       port,
@@ -227,7 +220,7 @@ describe.skipIf(!expired)("local gateway with an expired certificate", () => {
   afterAll(() => server.close());
 
   it("is refused for its dates, and reported as out of date rather than replaced", async () => {
-    const certificate = await fetchGatewayCertificate("127.0.0.1", { port });
+    const certificate = pinOf(expired!.cert);
     const error = await fetchDigestChallenge({
       host: "127.0.0.1",
       port,
@@ -297,49 +290,24 @@ describe("parseDigestChallenge", () => {
   });
 });
 
-describe("CertificateStore", () => {
-  it("keeps an address named like a prototype property as a plain key", () => {
-    const dir = mkdtempSync(join(tmpdir(), "tydom-store-"));
-    const path = join(dir, "certs.json");
-    new CertificateStore(path).save("__proto__", { fingerprint: "AA", pem: "pem" });
-    expect(new CertificateStore(path).load("__proto__")).toEqual({ fingerprint: "AA", pem: "pem" });
-    expect(({} as Record<string, unknown>)["fingerprint"]).toBeUndefined();
-    rmSync(dir, { recursive: true, force: true });
+describe("parseGatewayCertificate", () => {
+  it.skipIf(!gateway)("reads the PEM block openssl prints, and fingerprints it", () => {
+    const certificate = parseGatewayCertificate(`\n${gateway!.cert}\n`);
+    expect(certificate.fingerprint).toBe(new X509Certificate(gateway!.cert).fingerprint256);
+    expect(certificate.pem).toContain("-----BEGIN CERTIFICATE-----");
   });
 
-  it("leaves no temporary file behind once written", () => {
-    const dir = mkdtempSync(join(tmpdir(), "tydom-store-"));
-    const store = new CertificateStore(join(dir, "certs.json"));
-    store.save("192.168.1.42", { fingerprint: "AA", pem: "pem" });
-    expect(readdirSync(dir)).toEqual(["certs.json"]);
-    rmSync(dir, { recursive: true, force: true });
+  it.skipIf(!gateway)("accepts the block pasted on one line with \\n escapes", () => {
+    const oneLine = gateway!.cert.trim().split("\n").join("\\n");
+    expect(parseGatewayCertificate(oneLine).fingerprint).toBe(
+      new X509Certificate(gateway!.cert).fingerprint256,
+    );
   });
 
-  const dir = mkdtempSync(join(tmpdir(), "tydom-store-"));
-  afterAll(() => rmSync(dir, { recursive: true, force: true }));
-
-  it("remembers a certificate per address across instances", () => {
-    const path = join(dir, "nested", "certs.json");
-    new CertificateStore(path).save("192.168.1.42", { fingerprint: "AA:BB", pem: "PEM-1" });
-    new CertificateStore(path).save("192.168.1.64", { fingerprint: "CC:DD", pem: "PEM-2" });
-    const store = new CertificateStore(path);
-    expect(store.load("192.168.1.42")).toEqual({ fingerprint: "AA:BB", pem: "PEM-1" });
-    expect(store.load("192.168.1.64")).toEqual({ fingerprint: "CC:DD", pem: "PEM-2" });
-    expect(store.load("10.0.0.1")).toBeUndefined();
-  });
-
-  it("starts over rather than failing on a file that is not ours", () => {
-    const path = join(dir, "garbage.json");
-    writeFileSync(path, "not json");
-    const store = new CertificateStore(path);
-    expect(store.load("192.168.1.42")).toBeUndefined();
-    store.save("192.168.1.42", { fingerprint: "AA", pem: "P" });
-    expect(store.load("192.168.1.42")?.pem).toBe("P");
-  });
-
-  it("keeps nothing when there is nowhere to keep it", () => {
-    const store = new CertificateStore(undefined);
-    store.save("192.168.1.42", { fingerprint: "AA", pem: "P" });
-    expect(store.load("192.168.1.42")).toBeUndefined();
+  it("refuses anything that is not a certificate", () => {
+    expect(() => parseGatewayCertificate("AA:BB:CC")).toThrow("PEM certificate");
+    expect(() =>
+      parseGatewayCertificate("-----BEGIN CERTIFICATE-----\nnope\n-----END CERTIFICATE-----"),
+    ).toThrow("could not be read");
   });
 });
