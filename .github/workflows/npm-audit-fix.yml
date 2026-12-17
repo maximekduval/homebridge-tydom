@@ -1,0 +1,43 @@
+name: npm audit fix
+
+# Runs npm audit fix every Monday and opens (or updates) a pull request when
+# the lockfile changes. Only non-breaking fixes are applied (no --force), so a
+# semver-major upgrade still needs a human decision.
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: npm-audit-fix
+  cancel-in-progress: true
+
+jobs:
+  audit-fix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - name: npm audit fix
+        run: |
+          for dir in .; do
+            echo "::group::$dir"
+            (cd "$dir" && npm audit fix --package-lock-only --ignore-scripts || true)
+            echo "::endgroup::"
+          done
+      - name: Open pull request
+        uses: peter-evans/create-pull-request@v7
+        with:
+          branch: auto/npm-audit-fix
+          delete-branch: true
+          commit-message: "chore(deps): npm audit fix"
+          title: "chore(deps): npm audit fix"
+          body: |
+            Correctifs de sécurité appliqués automatiquement par `npm audit fix` (sans `--force`, donc sans montée de version majeure).
+          labels: dependencies, security
