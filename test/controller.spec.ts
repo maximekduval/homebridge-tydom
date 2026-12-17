@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import TydomController, {
   CONNECT_TIMEOUT_MS,
+  LOCAL_CONNECT_TIMEOUT_MS,
   RECONNECT_MAX_DELAY_MS,
   reconnectDelay,
   type TydomClientFactory,
@@ -19,7 +20,10 @@ import weather from "./fixtures/weather-endpoint.json" with { type: "json" };
  * driven by hand, which is what lets the reconnection paths — the ones with no
  * coverage at all until now — be exercised deterministically.
  */
-const createController = (clientFactory?: TydomClientFactory) => {
+const createController = (
+  clientFactory?: TydomClientFactory,
+  overrides: Partial<TydomPlatformConfig> = {},
+) => {
   const messages: string[] = [];
   const log = ((message: string) => messages.push(message)) as unknown as Logging;
   log.info = (message: string) => messages.push(`info: ${message}`);
@@ -43,6 +47,7 @@ const createController = (clientFactory?: TydomClientFactory) => {
     includedCategories: [],
     excludedCategories: [],
     debug: false,
+    ...overrides,
   } as unknown as TydomPlatformConfig;
 
   if (clientFactory) {
@@ -240,6 +245,10 @@ async function reachFirstConnectionFor(controller: TydomController): Promise<voi
  */
 class FakeClient extends EventEmitter {
   closed = false;
+  /** The login step `tydom-client` keeps in a private field, which the local login replaces. */
+  readonly originalLogin = async () => ({});
+  client: { login: unknown } = { login: this.originalLogin };
+  config = { userAgent: "fake-agent" };
   constructor(private readonly behaviour: () => "ok" | "fail" | "hang") {
     super();
   }
@@ -448,6 +457,202 @@ describe("reconnection", () => {
     clients.at(-1)!.emit("disconnect");
     await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
     expect(attempts).toBe(0);
+    controller.dispose();
+  });
+});
+
+const RELAY = "mediation.tydom.com";
+const LOCAL = "192.168.1.42";
+/** What parseConfig hands over with `localHostname`; never parsed by the controller. */
+const LOCAL_CERTIFICATE = { fingerprint: "AA:BB", pem: "test certificate" };
+
+/** Like `fakeClients`, but the outcome depends on which address the client was built for. */
+const fakeClientsByHost = (behaviour: (hostname: string) => "ok" | "fail" | "hang") => {
+  const clients: FakeClient[] = [];
+  const hostnames: string[] = [];
+  const factory = ((options: { hostname: string }) => {
+    hostnames.push(options.hostname);
+    const client = new FakeClient(() => behaviour(options.hostname));
+    clients.push(client);
+    return client;
+  }) as unknown as TydomClientFactory;
+  return { clients, hostnames, factory };
+};
+
+describe("local address and relay", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("starts with the preferred address, the relay alone being the default", () => {
+    const local = fakeClientsByHost(() => "ok");
+    createController(local.factory, {
+      localHostname: LOCAL,
+      localCertificate: LOCAL_CERTIFICATE,
+      preferLocal: true,
+    }).controller.dispose();
+    const relayFirst = fakeClientsByHost(() => "ok");
+    createController(relayFirst.factory, {
+      localHostname: LOCAL,
+      localCertificate: LOCAL_CERTIFICATE,
+      preferLocal: false,
+    }).controller.dispose();
+    const relayOnly = fakeClientsByHost(() => "ok");
+    createController(relayOnly.factory).controller.dispose();
+
+    expect(local.hostnames).toEqual([LOCAL]);
+    expect(relayFirst.hostnames).toEqual([RELAY]);
+    expect(relayOnly.hostnames).toEqual([RELAY]);
+  });
+
+  it("gives the local login to local clients only", () => {
+    const local = fakeClientsByHost(() => "ok");
+    createController(local.factory, {
+      localHostname: LOCAL,
+      localCertificate: LOCAL_CERTIFICATE,
+    }).controller.dispose();
+    const relay = fakeClientsByHost(() => "ok");
+    createController(relay.factory, {
+      localHostname: LOCAL,
+      localCertificate: LOCAL_CERTIFICATE,
+      preferLocal: false,
+    }).controller.dispose();
+
+    const [localClient] = local.clients;
+    const [relayClient] = relay.clients;
+    expect(typeof localClient?.client.login).toBe("function");
+    expect(localClient?.client.login).not.toBe(localClient?.originalLogin);
+    expect(relayClient?.client.login).toBe(relayClient?.originalLogin);
+  });
+
+  it("uses the relay alone, and says why, when tydom-client lacks the login step it replaces", () => {
+    const hostnames: string[] = [];
+    const factory = ((options: { hostname: string }) => {
+      hostnames.push(options.hostname);
+      const client = new FakeClient(() => "ok");
+      (client as unknown as { client: unknown }).client = undefined;
+      return client;
+    }) as unknown as TydomClientFactory;
+    const { controller, messages } = createController(factory, {
+      localHostname: LOCAL,
+      localCertificate: LOCAL_CERTIFICATE,
+    });
+
+    expect(hostnames).toEqual([LOCAL, RELAY]);
+    expect(messages.filter((m) => m.includes("cannot be used with this version"))).toHaveLength(1);
+    controller.dispose();
+  });
+
+  it("moves to the relay when the first attempt on the local address fails", async () => {
+    const { hostnames, factory } = fakeClientsByHost((host) => (host === LOCAL ? "fail" : "ok"));
+    const { controller, messages } = createController(factory, {
+      localHostname: LOCAL,
+      localCertificate: LOCAL_CERTIFICATE,
+    });
+
+    await expect(controller.connect()).rejects.toThrow("ECONNREFUSED");
+    await reachFirstConnectionFor(controller);
+
+    expect(hostnames).toEqual([LOCAL, RELAY]);
+    expect(controller.isConnected).toBe(true);
+    expect(messages.filter((m) => m.includes("cannot be reached, using"))).toHaveLength(1);
+    controller.dispose();
+  });
+
+  it("abandons a silent local address after ten seconds, not thirty", async () => {
+    const { hostnames, factory } = fakeClientsByHost((host) => (host === LOCAL ? "hang" : "ok"));
+    const { controller } = createController(factory, {
+      localHostname: LOCAL,
+      localCertificate: LOCAL_CERTIFICATE,
+    });
+
+    const connecting = controller.connect().catch((err: unknown) => err);
+    await vi.advanceTimersByTimeAsync(LOCAL_CONNECT_TIMEOUT_MS);
+    expect(String(await connecting)).toContain(
+      `timed out after ${LOCAL_CONNECT_TIMEOUT_MS / 1000}s`,
+    );
+
+    expect(hostnames).toEqual([LOCAL, RELAY]);
+    controller.dispose();
+  });
+
+  it("goes back to the preferred address first when a working connection drops", async () => {
+    let local: "ok" | "fail" = "fail";
+    const { clients, hostnames, factory } = fakeClientsByHost((host) =>
+      host === LOCAL ? local : "ok",
+    );
+    const { controller, messages } = createController(factory, {
+      localHostname: LOCAL,
+      localCertificate: LOCAL_CERTIFICATE,
+    });
+    await expect(controller.connect()).rejects.toThrow("ECONNREFUSED");
+    await reachFirstConnectionFor(controller);
+    hostnames.length = 0;
+
+    // The relay drops, and the local address is back: it is tried first.
+    local = "ok";
+    clients.at(-1)!.emit("disconnect");
+    expect(hostnames).toEqual([LOCAL]);
+    await vi.advanceTimersByTimeAsync(4_000);
+
+    expect(controller.isConnected).toBe(true);
+    expect(hostnames).toEqual([LOCAL]);
+    expect(messages.some((m) => m.includes(`hostname='${LOCAL}'`) || m.includes(LOCAL))).toBe(true);
+    controller.dispose();
+  });
+
+  it("tries the other address straight away after a failed attempt", async () => {
+    let local: "ok" | "fail" = "ok";
+    const { clients, hostnames, factory } = fakeClientsByHost((host) =>
+      host === LOCAL ? local : "ok",
+    );
+    const { controller, messages } = createController(factory, {
+      localHostname: LOCAL,
+      localCertificate: LOCAL_CERTIFICATE,
+    });
+    await reachFirstConnectionFor(controller);
+    hostnames.length = 0;
+
+    local = "fail";
+    clients.at(-1)!.emit("disconnect");
+    // Two seconds before the first attempt and two more before the second: the
+    // relay is reached in a handful of seconds, not after a minute's backoff.
+    await vi.advanceTimersByTimeAsync(7_000);
+
+    expect(hostnames).toEqual([LOCAL, RELAY]);
+    expect(controller.isConnected).toBe(true);
+    expect(messages.filter((m) => m.includes("cannot be reached, using"))).toHaveLength(1);
+    controller.dispose();
+  });
+
+  it("alternates through a long outage, warns once naming both, and recovers", async () => {
+    let down = false;
+    const { clients, hostnames, factory } = fakeClientsByHost(() => (down ? "fail" : "ok"));
+    const { controller, messages } = createController(factory, {
+      localHostname: LOCAL,
+      localCertificate: LOCAL_CERTIFICATE,
+    });
+    await reachFirstConnectionFor(controller);
+    hostnames.length = 0;
+
+    down = true;
+    clients.at(-1)!.emit("disconnect");
+    await vi.advanceTimersByTimeAsync(2 * 60 * 60 * 1000);
+
+    expect(hostnames.filter((host) => host === LOCAL).length).toBeGreaterThan(50);
+    expect(hostnames.filter((host) => host === RELAY).length).toBeGreaterThan(50);
+    const unreachable = messages.filter((m) => m.includes("still unreachable"));
+    expect(unreachable).toHaveLength(1);
+    expect(unreachable[0]).toContain(LOCAL);
+    expect(unreachable[0]).toContain(RELAY);
+
+    down = false;
+    await vi.advanceTimersByTimeAsync(RECONNECT_MAX_DELAY_MS + 1_000);
+    expect(controller.isConnected).toBe(true);
+    expect(messages.some((m) => m.includes("reachable again"))).toBe(true);
     controller.dispose();
   });
 });

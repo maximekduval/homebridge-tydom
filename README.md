@@ -149,7 +149,10 @@ They take precedence over the corresponding config fields.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `hostname` | `string` | — | `mediation.tydom.com` for the relay, or your gateway's LAN address (see [Connecting locally](#connecting-locally)). Required. |
+| `hostname` | `string` | — | `mediation.tydom.com` for the relay. Required. |
+| `localHostname` | `string` | — | Your gateway's address on the LAN, e.g. `192.168.1.42`. Needs `localCertificate`. The plugin then uses both ways in and moves to the other when one cannot be reached. See [Connecting locally](#connecting-locally). |
+| `localCertificate` | `string` | — | The certificate your gateway serves, as printed by `openssl` (see [Connecting locally](#connecting-locally)). Required for `localHostname` to be used. |
+| `preferLocal` | `boolean` | `true` | Which way in is tried first when `localHostname` is set. Ignored without it. |
 | `username` | `string` | — | Gateway MAC address, e.g. `001A25123456`. This is what selects the house — see [If your account has several houses](#if-your-account-has-several-houses). Required. |
 | `email` | `string` | — | Delta Dore account e-mail. Set it to have the gateway password fetched for you, which also changes what `password` below means. See [Finding your credentials](#finding-your-credentials). |
 | `password` | `string` | — | Your Delta Dore account password if `email` is set, otherwise the gateway's own password. Required, unless supplied via the environment. |
@@ -196,10 +199,35 @@ If you would rather trade the traffic for a guaranteed-fresh read every time, se
 
 ### Connecting locally
 
-Pointing `hostname` at your gateway's IP (e.g. `192.168.0.42`) skips Delta Dore's relay: lower latency, and it keeps working when the relay is down. Two caveats:
+Set `localHostname` to your gateway's address on the LAN and `localCertificate` to the certificate it serves, and keep `hostname` as it is. Without `localCertificate` the local address is ignored (the log says so) and the relay is used alone, as before.
 
-- The gateway serves a self-signed certificate, so Node must be started with `NODE_TLS_REJECT_UNAUTHORIZED=0`.
-- Tydom 2.0 firmware sometimes copes badly with several local clients at once, and can lock you out of the mobile app.
+Get the certificate from a machine on the same network as the gateway:
+
+```sh
+openssl s_client -connect 192.168.1.42:443 </dev/null 2>/dev/null | openssl x509
+```
+
+Paste the whole block it prints, `-----BEGIN CERTIFICATE-----` to `-----END CERTIFICATE-----`, into the *Gateway certificate* field of the plugin settings. In `config.json`, write the line breaks as `\n`:
+
+```json
+{
+  "platform": "Tydom",
+  "hostname": "mediation.tydom.com",
+  "localHostname": "192.168.1.42",
+  "localCertificate": "-----BEGIN CERTIFICATE-----\nMIIDHzCCAgegAwIBAgIU...\n-----END CERTIFICATE-----",
+  "username": "001A25123456",
+  "password": "YourPassw0rd"
+}
+```
+
+The plugin then has two ways to the gateway and uses whichever answers. The local one is tried first (`"preferLocal": false` puts the relay first): it is faster, and it keeps working when Delta Dore's relay is down or the gateway has lost its internet link. When the one in use drops, the plugin starts again from the preferred one; when an attempt fails it moves to the other within seconds. The log says once when the preferred one is being skipped.
+
+- **Give the gateway a fixed address** (a DHCP reservation in your router), so `localHostname` stays right. Use the IP address rather than a `.local` name, which often does not resolve inside Docker.
+- **Nothing is trusted that you did not paste.** The gateway serves a self-signed certificate, which normally forces `NODE_TLS_REJECT_UNAUTHORIZED=0` and switches verification off for the whole Homebridge process. The plugin does not need it, and never accepts a certificate unverified: connections to `localHostname` are checked by Node as usual (dates included), with your certificate as the only one accepted for that address. Everything else Homebridge connects to is verified as usual.
+- **If the gateway's certificate changes** (a firmware update, a replaced box), the plugin refuses the local address, says so in the log, and carries on through the relay. Run the command above again and paste the new certificate.
+- Tydom 2.0 firmware sometimes copes badly with several local clients at once, and can lock you out of the mobile app. If you see that, set `"preferLocal": false`: the local address is then only used while the relay is unreachable.
+
+Pointing `hostname` itself at the gateway's address is still possible, but it is the old way: it needs `NODE_TLS_REJECT_UNAUTHORIZED=0`, and the gateway does not answer the first request of the library's login on every firmware. Use `localHostname`.
 
 ## Device settings
 

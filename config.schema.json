@@ -12,7 +12,24 @@
         "type": "string",
         "required": true,
         "default": "mediation.tydom.com",
-        "description": "Leave as `mediation.tydom.com` to reach the gateway through Delta Dore's relay. To talk to it directly on your LAN, use its IP address or `.local` name — faster and it keeps working when the relay is down, but the gateway serves a self-signed certificate, so Node must be started with `NODE_TLS_REJECT_UNAUTHORIZED=0`."
+        "description": "Leave as `mediation.tydom.com` to reach the gateway through Delta Dore's relay. To also reach it on your LAN, fill in *Local address* below rather than putting the address here."
+      },
+      "localHostname": {
+        "title": "Local address",
+        "type": "string",
+        "description": "Your gateway's IP address on the LAN, e.g. `192.168.1.42` (give it a fixed address in your router). Needs the gateway certificate below. The plugin then uses both ways in and moves to the other when one cannot be reached, so it keeps working when Delta Dore's relay is down."
+      },
+      "localCertificate": {
+        "title": "Gateway certificate",
+        "type": "string",
+        "x-schema-form": { "type": "textarea" },
+        "description": "The certificate your gateway serves, the whole block from `-----BEGIN CERTIFICATE-----` to `-----END CERTIFICATE-----`. Get it on your network with `openssl s_client -connect 192.168.1.42:443 </dev/null 2>/dev/null | openssl x509` (use your gateway's address). Only this certificate is accepted for the local address; `NODE_TLS_REJECT_UNAUTHORIZED` is not needed."
+      },
+      "preferLocal": {
+        "title": "Try the local address first",
+        "type": "boolean",
+        "default": true,
+        "description": "On by default: faster and independent of the relay. Turn it off to use the relay first and the local address only when the relay cannot be reached (for example if the Delta Dore app misbehaves while the plugin is connected locally). Ignored without a local address."
       },
       "username": {
         "title": "Username",
@@ -129,7 +146,7 @@
     {
       "type": "fieldset",
       "title": "Connection",
-      "items": ["hostname", "username", "email", "password"]
+      "items": ["hostname", "localHostname", "localCertificate", "preferLocal", "username", "email", "password"]
     },
     {
       "type": "fieldset",

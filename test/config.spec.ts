@@ -7,6 +7,13 @@ import {
   MIN_REFRESH_INTERVAL_MS,
   parseConfig,
 } from "../src/config.js";
+import { readFileSync } from "node:fs";
+
+/** A throwaway self-signed certificate, public half only, standing in for the gateway's. */
+const CERTIFICATE = readFileSync(
+  new URL("./fixtures/gateway-certificate.pem", import.meta.url),
+  "utf8",
+);
 
 const base = {
   platform: "Tydom",
@@ -134,6 +141,64 @@ describe("parseConfig", () => {
     it("reads the locale from the environment at parse time, not import time", () => {
       expect(parseConfig(base, { HOMEBRIDGE_TYDOM_LOCALE: "en" }).locale).toBe("en");
       expect(parseConfig(base, { HOMEBRIDGE_TYDOM_LOCALE: "de" }).locale).toBe("fr");
+    });
+  });
+
+  describe("local address", () => {
+    it("is unset by default, which is what every existing install has", () => {
+      const config = parseConfig(base, {});
+      expect(config.localHostname).toBeUndefined();
+      expect(config.warnings).toEqual([]);
+    });
+
+    it("carries a second address and its certificate through, preferred by default", () => {
+      const config = parseConfig(
+        { ...base, localHostname: " 192.168.1.42 ", localCertificate: CERTIFICATE },
+        {},
+      );
+      expect(config.localHostname).toBe("192.168.1.42");
+      expect(config.localCertificate?.fingerprint).toMatch(/^([0-9A-F]{2}:){31}[0-9A-F]{2}$/);
+      expect(config.preferLocal).toBe(true);
+      expect(config.warnings).toEqual([]);
+    });
+
+    it("lets the relay be tried first instead", () => {
+      const config = parseConfig(
+        {
+          ...base,
+          localHostname: "192.168.1.42",
+          localCertificate: CERTIFICATE,
+          preferLocal: false,
+        },
+        {},
+      );
+      expect(config.preferLocal).toBe(false);
+    });
+
+    it("ignores the address without a certificate, and gives the command to get one", () => {
+      const config = parseConfig({ ...base, localHostname: "192.168.1.42" }, {});
+      expect(config.localHostname).toBeUndefined();
+      expect(config.localCertificate).toBeUndefined();
+      expect(config.warnings).toHaveLength(1);
+      expect(config.warnings[0]).toContain('"localCertificate" is missing');
+      expect(config.warnings[0]).toContain("openssl s_client -connect 192.168.1.42:443");
+    });
+
+    it("ignores the address when the certificate does not parse", () => {
+      const config = parseConfig(
+        { ...base, localHostname: "192.168.1.42", localCertificate: "AA:BB:CC" },
+        {},
+      );
+      expect(config.localHostname).toBeUndefined();
+      expect(config.warnings[0]).toContain("is not a valid certificate");
+    });
+
+    it("ignores an address that is the same as the main one, and says so", () => {
+      const config = parseConfig({ ...base, localHostname: "mediation.tydom.com" }, {});
+      expect(config.localHostname).toBeUndefined();
+      expect(config.warnings).toEqual([
+        'Ignoring "localHostname": it is the same address as "hostname".',
+      ]);
     });
   });
 
