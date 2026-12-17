@@ -293,6 +293,12 @@ describe("parseDigestChallenge", () => {
     });
   });
 
+  it("keeps a field named like a prototype property as a plain field", () => {
+    const challenge = parseDigestChallenge('Digest realm="r", nonce="n", __proto__="x"', "/u");
+    expect(Object.getPrototypeOf(challenge)).toBe(Object.prototype);
+    expect(challenge).toMatchObject({ realm: "r", nonce: "n", uri: "/u" });
+  });
+
   it("falls back to qop=auth when the challenge names none", () => {
     expect(parseDigestChallenge('Digest realm="r", nonce="n"', "/x").qop).toBe("auth");
   });

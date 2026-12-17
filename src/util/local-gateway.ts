@@ -266,15 +266,17 @@ export class CertificateStore {
 
 /** `realm="…", qop="auth", nonce="…"` into an object. Quoted or bare values. */
 export const parseDigestChallenge = (header: string, uri: string): DigestChallenge => {
-  const fields: Record<string, string> = {};
+  // The header comes from the network: collected in a `Map` so a field named
+  // `__proto__` stays a field and never reaches an object's prototype.
+  const fields = new Map<string, string>();
   for (const [, key, quoted, bare] of header
     .replace(/^\s*Digest\s+/i, "")
     .matchAll(/([a-zA-Z][\w-]*)=(?:"([^"]*)"|([^,\s]*))/g)) {
     if (key) {
-      fields[key] = quoted ?? bare ?? "";
+      fields.set(key, quoted ?? bare ?? "");
     }
   }
-  return { qop: "auth", realm: "", nonce: "", ...fields, uri };
+  return { qop: "auth", realm: "", nonce: "", ...Object.fromEntries(fields), uri };
 };
 
 /**
