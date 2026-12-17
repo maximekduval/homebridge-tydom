@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import type {
   DynamicPlatformPlugin,
   API as Homebridge,
@@ -127,7 +128,14 @@ export default class TydomPlatform implements DynamicPlatformPlugin {
     this.t = createTranslator(this.config.locale);
     this.pluginLog = createPluginLogger(log, this.config.debug);
 
-    this.controller = new TydomController(log, this.config);
+    // The certificate of the gateway on the LAN is remembered next to the
+    // accessory cache, so a restart does not have to learn it again.
+    const persistPath = (api.user as { persistPath?: () => string } | undefined)?.persistPath?.();
+    this.controller = new TydomController(log, this.config, undefined, {
+      certificatePath: persistPath
+        ? join(persistPath, "tydom-gateway-certificates.json")
+        : undefined,
+    });
     const controller = this.controller;
     const connectedClient = () => {
       if (!controller.isConnected) {

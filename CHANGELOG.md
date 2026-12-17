@@ -5,6 +5,25 @@ Changes of `homebridge-tydom-mk`, the fork of
 history of the versions before the fork is in the
 [upstream changelog](https://github.com/mgcrea/homebridge-tydom/blob/main/CHANGELOG.md).
 
+## 1.2.0
+
+- New `localHostname` option: the gateway's address on your network, used next
+  to the relay. The plugin keeps working when Delta Dore's relay is down or the
+  gateway has lost its internet link: when one way in cannot be reached it
+  moves to the other within seconds, and goes back to the first one the next
+  time the connection drops. The local address is tried first; set
+  `preferLocal` to `false` to put the relay first.
+- The gateway's self-signed certificate is read the first time the plugin
+  connects locally, remembered next to the accessory cache, and trusted for
+  that address only. `NODE_TLS_REJECT_UNAUTHORIZED=0` is not needed, so nothing
+  else in Homebridge loses its certificate checks. A certificate that changes is
+  refused, with the file to delete in the log.
+- The local login no longer sends the plain request the gateway never answers.
+  It asks for the Digest challenge with the WebSocket upgrade headers, which the
+  gateway does answer.
+- While the plugin reconnects, its log lines name the address in use, and warn
+  once when the preferred address is being skipped.
+
 ## 1.1.3
 
 - Bumped `ws`, a dependency of `tydom-client`, to fix a high severity denial

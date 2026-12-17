@@ -23,6 +23,22 @@ export type TydomLocale = Locale;
 /** The platform's configuration, parsed once and normalised. */
 export type TydomConfig = {
   hostname: string;
+  /**
+   * The gateway's address on the LAN, as a second way in next to `hostname`.
+   *
+   * Set, and the plugin keeps both: when one cannot be reached it moves to the
+   * other, so a Delta Dore outage (or a gateway that lost its internet link)
+   * does not leave the shutters without a plugin. Unset — every existing
+   * install — and nothing changes.
+   */
+  localHostname: string | undefined;
+  /**
+   * Which of the two ways in is tried first when both are configured.
+   *
+   * Defaults to the local one: it answers faster and does not depend on anything
+   * outside the house. Ignored without `localHostname`.
+   */
+  preferLocal: boolean;
   username: string;
   /**
    * The password — of the account when `email` is set, of the gateway when it
@@ -233,6 +249,14 @@ export const parseConfig = (config: PlatformConfig, env: ConfigEnv = process.env
     );
   }
 
+  // A second address only makes sense if it is a different one: the same value
+  // twice would just retry the way in that just failed.
+  let localHostname = asString(config["localHostname"]) || undefined;
+  if (localHostname === hostname) {
+    warn(`Ignoring "localHostname": it is the same address as "hostname".`);
+    localHostname = undefined;
+  }
+
   const localeCandidate = asString(env.HOMEBRIDGE_TYDOM_LOCALE) || asString(config["locale"]);
   const locale: TydomLocale = localeCandidate === "en" ? "en" : "fr";
 
@@ -249,6 +273,8 @@ export const parseConfig = (config: PlatformConfig, env: ConfigEnv = process.env
 
   return {
     hostname,
+    localHostname,
+    preferLocal: asBoolean(config["preferLocal"], true),
     username,
     password,
     email,

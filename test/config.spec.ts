@@ -137,6 +137,36 @@ describe("parseConfig", () => {
     });
   });
 
+  describe("local address", () => {
+    it("is unset by default, which is what every existing install has", () => {
+      const config = parseConfig(base, {});
+      expect(config.localHostname).toBeUndefined();
+      expect(config.warnings).toEqual([]);
+    });
+
+    it("carries a second address through, preferred by default", () => {
+      const config = parseConfig({ ...base, localHostname: " 192.168.1.42 " }, {});
+      expect(config.localHostname).toBe("192.168.1.42");
+      expect(config.preferLocal).toBe(true);
+    });
+
+    it("lets the relay be tried first instead", () => {
+      const config = parseConfig(
+        { ...base, localHostname: "192.168.1.42", preferLocal: false },
+        {},
+      );
+      expect(config.preferLocal).toBe(false);
+    });
+
+    it("ignores an address that is the same as the main one, and says so", () => {
+      const config = parseConfig({ ...base, localHostname: "mediation.tydom.com" }, {});
+      expect(config.localHostname).toBeUndefined();
+      expect(config.warnings).toEqual([
+        'Ignoring "localHostname": it is the same address as "hostname".',
+      ]);
+    });
+  });
+
   describe("refreshInterval", () => {
     it("converts the user-facing seconds to milliseconds", () => {
       expect(parseConfig({ ...base, refreshInterval: 600 } as never, {}).refreshIntervalMs).toBe(

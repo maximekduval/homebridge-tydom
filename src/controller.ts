@@ -45,6 +45,17 @@ import { debug } from "./platform/trace.js";
 import { stringifyError } from "./util/error.js";
 import { resolveGatewayPassword } from "./util/deltadore.js";
 import { maskEmail } from "./util/redact.js";
+import {
+  CertificateStore,
+  fetchDigestChallenge,
+  fetchGatewayCertificate,
+  isCertificateRejection,
+  LocalCertificateError,
+  pinHost,
+  unpinHost,
+  type DigestChallenge,
+  type PinnedCertificate,
+} from "./util/local-gateway.js";
 import type TydomClient from "tydom-client";
 import {
   createClient as createTydomClient,
@@ -79,6 +90,24 @@ export const RECONNECT_MAX_DELAY_MS = 60_000;
  * change, a gateway rebooting mid-handshake) stopped every later reconnection.
  */
 export const CONNECT_TIMEOUT_MS = 30_000;
+/**
+ * The same, for the gateway on the LAN.
+ *
+ * A box that is switched off or has changed address answers nothing, and the
+ * relay is waiting as the fallback: no reason to spend half a minute finding out.
+ */
+export const LOCAL_CONNECT_TIMEOUT_MS = 10_000;
+
+/** One way of reaching the gateway: Delta Dore's relay, or its address on the LAN. */
+export type GatewayEndpoint = { hostname: string; local: boolean };
+
+export type ControllerOptions = {
+  /**
+   * Where the certificate trusted for the local gateway is remembered.
+   * Without it the certificate is read again at every start.
+   */
+  certificatePath?: string | undefined;
+};
 
 export type ControllerUpdatePayload = {
   type: TydomAccessoryUpdateType;
@@ -143,6 +172,8 @@ export default class TydomController extends EventEmitter {
   private disconnectedAt: number | undefined;
   /** Logged the "still unreachable" warning for the current outage. */
   private warnedUnreachable = false;
+  /** Reported that the local gateway's certificate changed; once is enough. */
+  private warnedCertificate = false;
   private readonly clientFactory: TydomClientFactory;
   /**
    * The gateway password actually in use.
@@ -154,16 +185,51 @@ export default class TydomController extends EventEmitter {
   private gatewayPassword: string;
   /** Delta Dore label lookups, bound to the configured locale. */
   private readonly t: Translator;
+  /**
+   * The ways of reaching the gateway, the preferred one first.
+   *
+   * One entry unless `localHostname` is set. Every client is built for the entry
+   * at `endpointIndex` at that moment, so the index only ever moves together
+   * with a new client (see `resetClient`).
+   */
+  private readonly endpoints: GatewayEndpoint[];
+  private endpointIndex = 0;
+  /** Which endpoint each client was built for. */
+  private readonly clientEndpoints = new WeakMap<TydomClient, GatewayEndpoint>();
+  /**
+   * An attempt has completed, so the endpoint it used is known to work.
+   *
+   * What tells a connection that dropped (start again from the preferred
+   * endpoint, the usual one is probably back) from an attempt that failed (try
+   * the other endpoint rather than the same one again).
+   */
+  private established = false;
+  /** Logged that the preferred endpoint is being skipped, for the current outage. */
+  private warnedFallback = false;
+  private readonly certificates: CertificateStore;
+  /** The certificate trusted for each local address, once read or loaded. */
+  private readonly trusted = new Map<string, PinnedCertificate>();
   constructor(
     log: Logging,
     config: TydomPlatformConfig,
     clientFactory: TydomClientFactory = createTydomClient,
+    options: ControllerOptions = {},
   ) {
     super();
     this.clientFactory = clientFactory;
     this.config = config;
     this.log = log;
     this.t = createTranslator(config.locale);
+    this.certificates = new CertificateStore(options.certificatePath);
+    const relay: GatewayEndpoint = { hostname: config.hostname, local: false };
+    const local: GatewayEndpoint | undefined = config.localHostname
+      ? { hostname: config.localHostname, local: true }
+      : undefined;
+    this.endpoints = !local
+      ? [relay]
+      : config.preferLocal === false
+        ? [relay, local]
+        : [local, relay];
     // hostname/username/password are validated and resolved by parseConfig,
     // so there is nothing left to assert here.
     const { hostname, username, password, email } = config;
@@ -184,7 +250,9 @@ export default class TydomController extends EventEmitter {
    * client takes its password at construction time.
    */
   private createClient(password: string): TydomClient {
-    const { hostname, username } = this.config;
+    const { username } = this.config;
+    const endpoint = this.endpoint;
+    const { hostname } = endpoint;
     const client = this.clientFactory({
       username,
       password,
@@ -221,7 +289,73 @@ export default class TydomController extends EventEmitter {
       this.emit("connect");
     });
     client.on("disconnect", () => this.resetClient(client));
+    this.clientEndpoints.set(client, endpoint);
+    if (endpoint.local) {
+      this.useLocalLogin(client, endpoint.hostname);
+    }
     return client;
+  }
+
+  /** The endpoint new clients are built for, and the next attempt will use. */
+  private get endpoint(): GatewayEndpoint {
+    return this.endpoints[this.endpointIndex] as GatewayEndpoint;
+  }
+
+  /**
+   * Swap the first step of `tydom-client`'s login for one the gateway answers.
+   *
+   * The library keeps the step in a `client` field it does not expose, and
+   * calls `this.client.login()` before opening the socket. Everything after it
+   * (the Digest answer, the WebSocket, the requests) is the library's own.
+   */
+  private useLocalLogin(client: TydomClient, host: string): void {
+    const { username } = this.config;
+    const userAgent =
+      (client as unknown as { config?: { userAgent?: string } }).config?.userAgent ?? "";
+    const search = new URLSearchParams({ mac: username, appli: "1" }).toString();
+    const uri = `/mediation/client?${search}`;
+    (client as unknown as { client: { login: () => Promise<DigestChallenge> } }).client = {
+      login: async () => {
+        const { pem } = await this.trustGateway(host);
+        try {
+          return await fetchDigestChallenge({ host, uri, pem, userAgent });
+        } catch (err) {
+          throw isCertificateRejection(err) ? this.certificateChanged(host) : err;
+        }
+      },
+    };
+  }
+
+  /**
+   * The certificate to hold the gateway at `host` to, read on first use.
+   *
+   * Trust on first use: the first connection records what the gateway presents
+   * and every later one is refused if it presents anything else. Remembered in
+   * Homebridge's persist directory so a restart does not start over.
+   */
+  private async trustGateway(host: string): Promise<PinnedCertificate> {
+    let certificate = this.trusted.get(host) ?? this.certificates.load(host);
+    if (!certificate) {
+      certificate = await fetchGatewayCertificate(host);
+      this.certificates.save(host, certificate);
+      this.log.info(
+        `Trusting the certificate of the gateway at ${styleString(host)} from now on ` +
+          `(SHA-256 ${certificate.fingerprint})`,
+      );
+    }
+    this.trusted.set(host, certificate);
+    pinHost(host, certificate.pem);
+    return certificate;
+  }
+
+  private certificateChanged(host: string): LocalCertificateError {
+    const where = this.certificates.location;
+    return new LocalCertificateError(
+      host,
+      where
+        ? `delete ${where} and restart Homebridge to trust the new one`
+        : "restart Homebridge to trust the new one",
+    );
   }
 
   private resetClient(client: TydomClient): void {
@@ -229,12 +363,13 @@ export default class TydomController extends EventEmitter {
       return;
     }
     this.closeClient(client);
+    this.chooseNextEndpoint();
     this.client = this.createClient(this.gatewayPassword);
     if (this.connected) {
       this.connected = false;
       this.disconnectedAt ??= Date.now();
       debug(
-        `Disconnected from Tydom hostname=${styleString(this.config.hostname)}, reconnecting...`,
+        `Disconnected from Tydom hostname=${styleString(this.clientEndpoints.get(client)?.hostname ?? this.config.hostname)}, reconnecting...`,
       );
     }
     if (this.refreshInterval) {
@@ -243,6 +378,63 @@ export default class TydomController extends EventEmitter {
     }
     this.emit("disconnect");
     this.scheduleReconnect();
+  }
+
+  /**
+   * Decide which endpoint the replacement client is built for.
+   *
+   * A connection that had been working and dropped goes back to the preferred
+   * endpoint: the usual way in is probably still there, and trying it first costs
+   * one short attempt. An attempt that failed moves on to the other one rather
+   * than knocking on the same door again, which is the whole point of having two.
+   */
+  private chooseNextEndpoint(): void {
+    const wasEstablished = this.established;
+    this.established = false;
+    if (this.endpoints.length < 2) {
+      return;
+    }
+    this.endpointIndex = wasEstablished ? 0 : (this.endpointIndex + 1) % this.endpoints.length;
+  }
+
+  /** The endpoints as they read in a log line: one address, or both. */
+  private get endpointLabel(): string {
+    const hosts = this.endpoints.map(({ hostname }) => styleString(hostname)).join(" and ");
+    return `${this.endpoints.length > 1 ? "hostnames" : "hostname"}=${hosts}`;
+  }
+
+  /**
+   * Say so, once per outage, when the preferred endpoint is being skipped.
+   *
+   * Without it the log would show a gateway that is fine while the plugin quietly
+   * relies on the fallback, and the first sign of trouble would be the day that
+   * one goes too.
+   */
+  private noteEndpointInUse(endpoint: GatewayEndpoint): void {
+    const [preferred] = this.endpoints;
+    if (endpoint === preferred) {
+      this.warnedFallback = false;
+      return;
+    }
+    if (!this.warnedFallback && preferred) {
+      this.warnedFallback = true;
+      this.log.warn(
+        `Tydom ${styleString(preferred.hostname)} cannot be reached, using ` +
+          `${styleString(endpoint.hostname)} instead. The plugin goes back to the first one ` +
+          `the next time the connection drops.`,
+      );
+    }
+  }
+
+  /**
+   * How many full rounds of the endpoints have failed, for the backoff.
+   *
+   * With two endpoints the second attempt of a round follows the first closely
+   * and only a whole failed round lengthens the wait, so a dead relay does not
+   * delay the fallback by a minute.
+   */
+  private get backoffStep(): number {
+    return Math.floor(this.reconnectAttempts / this.endpoints.length);
   }
 
   /**
@@ -263,10 +455,12 @@ export default class TydomController extends EventEmitter {
   }
 
   private async openSocket(client: TydomClient): Promise<void> {
+    const endpoint = this.clientEndpoints.get(client);
+    const timeout = endpoint?.local ? LOCAL_CONNECT_TIMEOUT_MS : CONNECT_TIMEOUT_MS;
     await withTimeout(
       client.connect(),
-      CONNECT_TIMEOUT_MS,
-      `Connecting to ${this.config.hostname} timed out after ${CONNECT_TIMEOUT_MS / 1000}s`,
+      timeout,
+      `Connecting to ${endpoint?.hostname ?? this.config.hostname} timed out after ${timeout / 1000}s`,
     );
   }
 
@@ -301,14 +495,26 @@ export default class TydomController extends EventEmitter {
     if (this.disposed || !this.hasConnectedOnce || this.reconnecting || this.reconnectTimer) {
       return;
     }
-    const delay = reconnectDelay(this.reconnectAttempts);
+    const delay = reconnectDelay(this.backoffStep);
     this.reconnectAttempts += 1;
-    debug(`Reconnecting to hostname=${styleString(this.config.hostname)} in ${delay}ms`);
+    debug(`Reconnecting to hostname=${styleString(this.endpoint.hostname)} in ${delay}ms`);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = undefined;
       void this.reconnect();
     }, delay);
     this.reconnectTimer.unref?.();
+  }
+
+  /**
+   * A certificate that no longer matches is worth saying once, loudly: it keeps
+   * failing the same way on every round, and the fallback hides it from anyone
+   * only looking at whether the shutters work.
+   */
+  private reportCertificateProblem(err: unknown): void {
+    if (err instanceof LocalCertificateError && !this.warnedCertificate) {
+      this.warnedCertificate = true;
+      this.log.error(err.message);
+    }
   }
 
   private async reconnect(): Promise<void> {
@@ -317,13 +523,16 @@ export default class TydomController extends EventEmitter {
     }
     this.reconnecting = true;
     const client = this.client;
-    const hostname = styleString(this.config.hostname);
+    const endpoint = this.clientEndpoints.get(client) ?? this.endpoint;
+    const hostname = styleString(endpoint.hostname);
     try {
       await this.openSocket(client);
       await this.pingAfterConnect(client);
       await client.post("/refresh/all");
       this.checkConnection(client);
+      this.established = true;
       this.scheduleRefresh();
+      this.noteEndpointInUse(endpoint);
 
       const downFor = Date.now() - (this.disconnectedAt ?? Date.now());
       this.disconnectedAt = undefined;
@@ -339,18 +548,16 @@ export default class TydomController extends EventEmitter {
         return;
       }
       const message = err instanceof Error ? err.message : String(err);
-      if (
-        !this.warnedUnreachable &&
-        reconnectDelay(this.reconnectAttempts) >= RECONNECT_MAX_DELAY_MS
-      ) {
+      this.reportCertificateProblem(err);
+      if (!this.warnedUnreachable && reconnectDelay(this.backoffStep) >= RECONNECT_MAX_DELAY_MS) {
         this.warnedUnreachable = true;
         this.log.warn(
-          `Tydom hostname=${hostname} is still unreachable (${message}), ` +
+          `Tydom ${this.endpointLabel} is still unreachable (${message}), ` +
             `waiting about ${RECONNECT_MAX_DELAY_MS / 1000}s between attempts`,
         );
       }
       debug(
-        `Reconnection attempt ${this.reconnectAttempts} failed: ${stringifyError(err as Error)}`,
+        `Reconnection attempt ${this.reconnectAttempts} via ${styleString(endpoint.hostname)} failed: ${stringifyError(err as Error)}`,
       );
     } finally {
       this.reconnecting = false;
@@ -408,7 +615,7 @@ export default class TydomController extends EventEmitter {
 
   async connect(): Promise<void> {
     const { hostname, username } = this.config;
-    debug(`Connecting to hostname=${styleString(hostname)}...`);
+    debug(`Connecting to hostname=${styleString(this.endpoint.hostname)}...`);
     // Outside the try below, and before the socket: a rejected account
     // credential is not a failure to reach the gateway, and reporting it as one
     // hides the only thing the user can act on. `didFinishLaunching` recognises
@@ -418,14 +625,18 @@ export default class TydomController extends EventEmitter {
       return;
     }
     const client = this.client;
+    const via = this.clientEndpoints.get(client)?.hostname ?? hostname;
     try {
       await this.openSocket(client);
       await this.pingAfterConnect(client);
       this.disconnectedAt = undefined;
       this.hasConnectedOnce = true;
+      this.established = true;
+      this.noteEndpointInUse(this.clientEndpoints.get(client) ?? this.endpoint);
     } catch (err) {
       this.resetClient(client);
-      this.log.error(`Failed to connect to Tydom hostname=${hostname} with username="${username}"`);
+      this.reportCertificateProblem(err);
+      this.log.error(`Failed to connect to Tydom hostname=${via} with username="${username}"`);
       throw err;
     }
   }
@@ -590,6 +801,11 @@ export default class TydomController extends EventEmitter {
     }
     this.connected = false;
     this.closeClient(this.client);
+    for (const { hostname, local } of this.endpoints) {
+      if (local) {
+        unpinHost(hostname);
+      }
+    }
   }
 
   handleMessage(message: TydomHttpMessage): void {
