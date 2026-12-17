@@ -299,6 +299,15 @@ describe("parseDigestChallenge", () => {
 });
 
 describe("CertificateStore", () => {
+  it("keeps an address named like a prototype property as a plain key", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tydom-store-"));
+    const path = join(dir, "certs.json");
+    new CertificateStore(path).save("__proto__", { fingerprint: "AA", pem: "pem" });
+    expect(new CertificateStore(path).load("__proto__")).toEqual({ fingerprint: "AA", pem: "pem" });
+    expect(({} as Record<string, unknown>)["fingerprint"]).toBeUndefined();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
   it("leaves no temporary file behind once written", () => {
     const dir = mkdtempSync(join(tmpdir(), "tydom-store-"));
     const store = new CertificateStore(join(dir, "certs.json"));

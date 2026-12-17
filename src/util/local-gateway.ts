@@ -220,37 +220,47 @@ export class CertificateStore {
   }
 
   load(host: string): PinnedCertificate | undefined {
-    if (!this.path) {
-      return undefined;
-    }
-    try {
-      const all = JSON.parse(readFileSync(this.path, "utf8")) as Record<string, PinnedCertificate>;
-      const entry = all[host];
-      return entry && typeof entry.pem === "string" && typeof entry.fingerprint === "string"
-        ? entry
-        : undefined;
-    } catch {
-      return undefined;
-    }
+    const entry = this.readAll().get(host);
+    return entry && typeof entry.pem === "string" && typeof entry.fingerprint === "string"
+      ? entry
+      : undefined;
   }
 
   save(host: string, certificate: PinnedCertificate): void {
     if (!this.path) {
       return;
     }
-    let all: Record<string, PinnedCertificate> = {};
-    try {
-      all = JSON.parse(readFileSync(this.path, "utf8")) as Record<string, PinnedCertificate>;
-    } catch {
-      // No file yet, or one that is not ours to keep: start a fresh one.
-    }
-    all[host] = certificate;
+    const all = this.readAll();
+    all.set(host, certificate);
     mkdirSync(dirname(this.path), { recursive: true });
     // Written beside and renamed over: a crash mid-write leaves the previous
     // file whole rather than one that `load` reads as empty.
     const temporary = `${this.path}.${process.pid}.tmp`;
-    writeFileSync(temporary, `${JSON.stringify(all, null, 2)}\n`, { mode: 0o600 });
+    writeFileSync(temporary, `${JSON.stringify(Object.fromEntries(all), null, 2)}\n`, {
+      mode: 0o600,
+    });
     renameSync(temporary, this.path);
+  }
+
+  /**
+   * Every remembered certificate, keyed by address.
+   *
+   * A `Map` rather than the parsed object: the address comes from the config,
+   * and an address such as `__proto__` must stay a key, never reach the
+   * object's prototype. A missing or unreadable file reads as empty.
+   */
+  private readAll(): Map<string, PinnedCertificate> {
+    if (!this.path) {
+      return new Map();
+    }
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(this.path, "utf8"));
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? new Map(Object.entries(parsed as Record<string, PinnedCertificate>))
+        : new Map();
+    } catch {
+      return new Map();
+    }
   }
 }
 
