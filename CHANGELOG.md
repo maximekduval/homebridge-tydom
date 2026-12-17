@@ -14,10 +14,15 @@ history of the versions before the fork is in the
   time the connection drops. The local address is tried first; set
   `preferLocal` to `false` to put the relay first.
 - The gateway's self-signed certificate is read the first time the plugin
-  connects locally, remembered next to the accessory cache, and trusted for
-  that address only. `NODE_TLS_REJECT_UNAUTHORIZED=0` is not needed, so nothing
-  else in Homebridge loses its certificate checks. A certificate that changes is
+  connects locally, remembered next to the accessory cache once a login through
+  it has succeeded, and trusted for that address only, by its SHA-256
+  fingerprint: a gateway whose factory certificate has expired is still
+  recognised. `NODE_TLS_REJECT_UNAUTHORIZED=0` is not needed, so nothing else in
+  Homebridge loses its certificate checks. A certificate that changes is
   refused, with the file to delete in the log.
+- `tydom-client` is pinned to 0.16.1: the local login replaces a step the
+  library does not expose. If an installed version lacks it, the plugin says so
+  and uses the relay alone.
 - The local login no longer sends the plain request the gateway never answers.
   It asks for the Digest challenge with the WebSocket upgrade headers, which the
   gateway does answer.

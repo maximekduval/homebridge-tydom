@@ -245,6 +245,10 @@ async function reachFirstConnectionFor(controller: TydomController): Promise<voi
  */
 class FakeClient extends EventEmitter {
   closed = false;
+  /** The login step `tydom-client` keeps in a private field, which the local login replaces. */
+  readonly originalLogin = async () => ({});
+  client: { login: unknown } = { login: this.originalLogin };
+  config = { userAgent: "fake-agent" };
   constructor(private readonly behaviour: () => "ok" | "fail" | "hang") {
     super();
   }
@@ -509,10 +513,26 @@ describe("local address and relay", () => {
       preferLocal: false,
     }).controller.dispose();
 
-    const loginOf = (client: FakeClient | undefined) =>
-      (client as unknown as { client?: { login?: unknown } } | undefined)?.client?.login;
-    expect(typeof loginOf(local.clients[0])).toBe("function");
-    expect(loginOf(relay.clients[0])).toBeUndefined();
+    const [localClient] = local.clients;
+    const [relayClient] = relay.clients;
+    expect(typeof localClient?.client.login).toBe("function");
+    expect(localClient?.client.login).not.toBe(localClient?.originalLogin);
+    expect(relayClient?.client.login).toBe(relayClient?.originalLogin);
+  });
+
+  it("uses the relay alone, and says why, when tydom-client lacks the login step it replaces", () => {
+    const hostnames: string[] = [];
+    const factory = ((options: { hostname: string }) => {
+      hostnames.push(options.hostname);
+      const client = new FakeClient(() => "ok");
+      (client as unknown as { client: unknown }).client = undefined;
+      return client;
+    }) as unknown as TydomClientFactory;
+    const { controller, messages } = createController(factory, { localHostname: LOCAL });
+
+    expect(hostnames).toEqual([LOCAL, RELAY]);
+    expect(messages.filter((m) => m.includes("cannot be used with this version"))).toHaveLength(1);
+    controller.dispose();
   });
 
   it("moves to the relay when the first attempt on the local address fails", async () => {

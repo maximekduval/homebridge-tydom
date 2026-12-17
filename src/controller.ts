@@ -49,11 +49,12 @@ import {
   CertificateStore,
   fetchDigestChallenge,
   fetchGatewayCertificate,
+  installLocalLogin,
   isCertificateRejection,
   LocalCertificateError,
   pinHost,
+  repinHost,
   unpinHost,
-  type DigestChallenge,
   type PinnedCertificate,
 } from "./util/local-gateway.js";
 import type TydomClient from "tydom-client";
@@ -192,7 +193,7 @@ export default class TydomController extends EventEmitter {
    * at `endpointIndex` at that moment, so the index only ever moves together
    * with a new client (see `resetClient`).
    */
-  private readonly endpoints: GatewayEndpoint[];
+  private endpoints: GatewayEndpoint[];
   private endpointIndex = 0;
   /** Which endpoint each client was built for. */
   private readonly clientEndpoints = new WeakMap<TydomClient, GatewayEndpoint>();
@@ -209,6 +210,14 @@ export default class TydomController extends EventEmitter {
   private readonly certificates: CertificateStore;
   /** The certificate trusted for each local address, once read or loaded. */
   private readonly trusted = new Map<string, PinnedCertificate>();
+  /**
+   * Certificates read on first use and not yet saved: they are only written to
+   * disk once a login through them has succeeded, so a wrong `localHostname`
+   * (the router, a NAS) does not leave its certificate trusted for that address.
+   */
+  private readonly unconfirmed = new Set<string>();
+  /** Local addresses this controller holds a pin on, released by `dispose`. */
+  private readonly pinned = new Set<string>();
   constructor(
     log: Logging,
     config: TydomPlatformConfig,
@@ -242,21 +251,12 @@ export default class TydomController extends EventEmitter {
     this.gatewayPassword = email ? "" : password;
     this.client = this.createClient(this.gatewayPassword);
   }
-  /**
-   * Build a client for `password` and wire its events up.
-   *
-   * Split out of the constructor because account-derived credentials only
-   * arrive once `connect` has been able to await the account API, and the
-   * client takes its password at construction time.
-   */
-  private createClient(password: string): TydomClient {
-    const { username } = this.config;
-    const endpoint = this.endpoint;
-    const { hostname } = endpoint;
-    const client = this.clientFactory({
-      username,
+  /** Construct a client for `endpoint`, with nothing wired to it yet. */
+  private buildClient(endpoint: GatewayEndpoint, password: string): TydomClient {
+    return this.clientFactory({
+      username: this.config.username,
       password,
-      hostname,
+      hostname: endpoint.hostname,
       followUpDebounce: 500,
       // The controller owns reconnection (see `scheduleReconnect`): the
       // library's own loop backs off for days and stalls on a hung attempt.
@@ -266,6 +266,42 @@ export default class TydomController extends EventEmitter {
       // client is replaced after every attempt that times out.
       closeOnExit: false,
     });
+  }
+
+  /**
+   * Give up on the local address for the life of the process.
+   *
+   * Only when the installed `tydom-client` does not have the login step this
+   * plugin replaces: every attempt would fail the same way, so the relay is
+   * used alone, and the log says why once.
+   */
+  private disableLocal(): void {
+    this.log.error(
+      "The local address cannot be used with this version of tydom-client " +
+        "(its login step has moved). Using the relay only; please report this.",
+    );
+    this.endpoints = this.endpoints.filter(({ local }) => !local);
+    this.endpointIndex = 0;
+  }
+
+  /**
+   * Build a client for `password` and wire its events up.
+   *
+   * Split out of the constructor because account-derived credentials only
+   * arrive once `connect` has been able to await the account API, and the
+   * client takes its password at construction time.
+   */
+  private createClient(password: string): TydomClient {
+    const { username } = this.config;
+    let endpoint = this.endpoint;
+    let client = this.buildClient(endpoint, password);
+    if (endpoint.local && !this.useLocalLogin(client, endpoint.hostname)) {
+      // Nothing is wired to it yet: dropping it is enough.
+      this.disableLocal();
+      endpoint = this.endpoint;
+      client = this.buildClient(endpoint, password);
+    }
+    const { hostname } = endpoint;
     client.on("message", (message: TydomHttpMessage) => {
       try {
         this.handleMessage(message);
@@ -290,9 +326,6 @@ export default class TydomController extends EventEmitter {
     });
     client.on("disconnect", () => this.resetClient(client));
     this.clientEndpoints.set(client, endpoint);
-    if (endpoint.local) {
-      this.useLocalLogin(client, endpoint.hostname);
-    }
     return client;
   }
 
@@ -307,23 +340,26 @@ export default class TydomController extends EventEmitter {
    * The library keeps the step in a `client` field it does not expose, and
    * calls `this.client.login()` before opening the socket. Everything after it
    * (the Digest answer, the WebSocket, the requests) is the library's own.
+   * Returns `false` when the installed library does not have that field.
    */
-  private useLocalLogin(client: TydomClient, host: string): void {
+  private useLocalLogin(client: TydomClient, host: string): boolean {
     const { username } = this.config;
-    const userAgent =
-      (client as unknown as { config?: { userAgent?: string } }).config?.userAgent ?? "";
     const search = new URLSearchParams({ mac: username, appli: "1" }).toString();
     const uri = `/mediation/client?${search}`;
-    (client as unknown as { client: { login: () => Promise<DigestChallenge> } }).client = {
-      login: async () => {
-        const { pem } = await this.trustGateway(host);
-        try {
-          return await fetchDigestChallenge({ host, uri, pem, userAgent });
-        } catch (err) {
-          throw isCertificateRejection(err) ? this.certificateChanged(host) : err;
-        }
-      },
-    };
+    const installed = installLocalLogin(client, async (userAgent) => {
+      const { fingerprint } = await this.trustGateway(host);
+      try {
+        return await fetchDigestChallenge({ host, uri, fingerprint, userAgent });
+      } catch (err) {
+        throw isCertificateRejection(err) ? this.certificateChanged(host) : err;
+      }
+    });
+    if (installed) {
+      // The WebSocket only opens once the gateway accepted the Digest answer:
+      // proof enough that the certificate read on first use is the gateway's.
+      client.once("connect", () => this.confirmCertificate(host));
+    }
+    return installed;
   }
 
   /**
@@ -337,15 +373,42 @@ export default class TydomController extends EventEmitter {
     let certificate = this.trusted.get(host) ?? this.certificates.load(host);
     if (!certificate) {
       certificate = await fetchGatewayCertificate(host);
-      this.certificates.save(host, certificate);
-      this.log.info(
-        `Trusting the certificate of the gateway at ${styleString(host)} from now on ` +
-          `(SHA-256 ${certificate.fingerprint})`,
-      );
+      this.unconfirmed.add(host);
     }
     this.trusted.set(host, certificate);
-    pinHost(host, certificate.pem);
+    if (this.pinned.has(host)) {
+      repinHost(host, certificate.fingerprint);
+    } else {
+      this.pinned.add(host);
+      pinHost(host, certificate.fingerprint);
+    }
     return certificate;
+  }
+
+  /**
+   * Keep a certificate read on first use, now that a login through it worked.
+   *
+   * Until then it lives in memory only: a failed first attempt is read again
+   * next time rather than remembered.
+   */
+  private confirmCertificate(host: string): void {
+    const certificate = this.trusted.get(host);
+    if (this.disposed || !certificate || !this.unconfirmed.delete(host)) {
+      return;
+    }
+    try {
+      this.certificates.save(host, certificate);
+    } catch (err) {
+      this.log.warn(
+        `Could not remember the certificate of the gateway at ${styleString(host)} ` +
+          `(${stringifyError(err as Error)}); it will be read again at the next start`,
+      );
+      return;
+    }
+    this.log.info(
+      `Trusting the certificate of the gateway at ${styleString(host)} from now on ` +
+        `(SHA-256 ${certificate.fingerprint})`,
+    );
   }
 
   private certificateChanged(host: string): LocalCertificateError {
@@ -801,11 +864,10 @@ export default class TydomController extends EventEmitter {
     }
     this.connected = false;
     this.closeClient(this.client);
-    for (const { hostname, local } of this.endpoints) {
-      if (local) {
-        unpinHost(hostname);
-      }
+    for (const host of this.pinned) {
+      unpinHost(host);
     }
+    this.pinned.clear();
   }
 
   handleMessage(message: TydomHttpMessage): void {
