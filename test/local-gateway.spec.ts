@@ -13,6 +13,7 @@ import {
   fetchDigestChallenge,
   fetchGatewayCertificate,
   installLocalLogin,
+  isCertificateOutOfDate,
   isCertificateRejection,
   parseDigestChallenge,
   pinHost,
@@ -102,7 +103,7 @@ const makeExpiredCertificate = (): { key: string; cert: string } | undefined => 
 const gateway = makeCertificate("gateway");
 const stranger = makeCertificate("stranger");
 const expired = makeExpiredCertificate();
-const fingerprintOfPem = (pem: string): string => new X509Certificate(pem).fingerprint256;
+const pinOf = (pem: string) => ({ pem, fingerprint: new X509Certificate(pem).fingerprint256 });
 const CHALLENGE = 'Digest realm="Protected Area", qop="auth", nonce="abc123", opaque="xyz"';
 
 describe.skipIf(!gateway || !stranger)("local gateway TLS", () => {
@@ -144,12 +145,12 @@ describe.skipIf(!gateway || !stranger)("local gateway TLS", () => {
   });
 
   it("answers the login's first step with the Digest challenge, sending no credentials", async () => {
-    const { fingerprint } = await fetchGatewayCertificate("127.0.0.1", { port });
+    const certificate = await fetchGatewayCertificate("127.0.0.1", { port });
     const challenge = await fetchDigestChallenge({
       host: "127.0.0.1",
       port,
       uri: "/mediation/client?mac=001A25123456&appli=1",
-      fingerprint,
+      certificate,
       userAgent: "test-agent",
     });
     expect(challenge).toMatchObject({
@@ -169,7 +170,7 @@ describe.skipIf(!gateway || !stranger)("local gateway TLS", () => {
       host: "127.0.0.1",
       port,
       uri: "/mediation/client",
-      fingerprint: fingerprintOfPem(stranger!.cert),
+      certificate: pinOf(stranger!.cert),
       userAgent: "test-agent",
     }).catch((err: unknown) => err);
     expect(error).toBeInstanceOf(Error);
@@ -181,14 +182,21 @@ describe.skipIf(!gateway || !stranger)("local gateway TLS", () => {
     // Plain `https.get`, as `ws` does it: no TLS options of its own.
     await expect(get("127.0.0.1")).rejects.toMatchObject({ code: "DEPTH_ZERO_SELF_SIGNED_CERT" });
 
-    pinHost("127.0.0.1", fingerprintOfPem(gateway!.cert));
+    pinHost("127.0.0.1", pinOf(gateway!.cert));
     await expect(get("127.0.0.1")).resolves.toBe(401);
     // Another name for the same machine is not the pinned address: still verified.
     await expect(get("localhost")).rejects.toMatchObject({ code: "DEPTH_ZERO_SELF_SIGNED_CERT" });
     unpinHost("127.0.0.1");
 
     requests.length = 0;
-    pinHost("127.0.0.1", fingerprintOfPem(stranger!.cert));
+    pinHost("127.0.0.1", pinOf(stranger!.cert));
+    await expect(get("127.0.0.1")).rejects.toMatchObject({ code: "DEPTH_ZERO_SELF_SIGNED_CERT" });
+    expect(requests).toHaveLength(0);
+    unpinHost("127.0.0.1");
+
+    // The right certificate as CA but another fingerprint on record: the
+    // fingerprint check stands in for the host name check and refuses it.
+    pinHost("127.0.0.1", { pem: gateway!.cert, fingerprint: pinOf(stranger!.cert).fingerprint });
     await expect(get("127.0.0.1")).rejects.toMatchObject({ code: CERTIFICATE_MISMATCH });
     expect(requests).toHaveLength(0);
 
@@ -197,16 +205,17 @@ describe.skipIf(!gateway || !stranger)("local gateway TLS", () => {
   });
 
   it("keeps a pin while another holder still needs it", async () => {
-    const fingerprint = fingerprintOfPem(gateway!.cert);
-    pinHost("127.0.0.1", fingerprint);
-    pinHost("127.0.0.1", fingerprint);
+    pinHost("127.0.0.1", pinOf(gateway!.cert));
+    pinHost("127.0.0.1", pinOf(gateway!.cert));
     unpinHost("127.0.0.1");
     await expect(get("127.0.0.1")).resolves.toBe(401);
   });
 });
 
 describe.skipIf(!expired)("local gateway with an expired certificate", () => {
-  const server = https.createServer({ key: expired?.key, cert: expired?.cert }, (_req, res) => {
+  const requests: unknown[] = [];
+  const server = https.createServer({ key: expired?.key, cert: expired?.cert }, (req, res) => {
+    requests.push(req.headers);
     res.writeHead(401, { "WWW-Authenticate": CHALLENGE });
     res.end();
   });
@@ -216,38 +225,22 @@ describe.skipIf(!expired)("local gateway with an expired certificate", () => {
     port = (server.address() as AddressInfo).port;
   });
   afterAll(() => server.close());
-  afterEach(() => unpinHost("127.0.0.1"));
 
-  it("recognises it by its fingerprint, which a certificate authority check would refuse", async () => {
-    const { fingerprint } = await fetchGatewayCertificate("127.0.0.1", { port });
-    await expect(
-      fetchDigestChallenge({
-        host: "127.0.0.1",
-        port,
-        uri: "/mediation/client",
-        fingerprint,
-        userAgent: "t",
-      }),
-    ).resolves.toMatchObject({ realm: "Protected Area" });
-
-    pinHost("127.0.0.1", fingerprint);
-    const status = await new Promise<number>((resolve, reject) => {
-      https
-        .get({ host: "127.0.0.1", port, path: "/", agent: false }, (res) => {
-          res.resume();
-          resolve(res.statusCode ?? 0);
-        })
-        .on("error", reject);
-    });
-    expect(status).toBe(401);
+  it("is refused for its dates, and reported as out of date rather than replaced", async () => {
+    const certificate = await fetchGatewayCertificate("127.0.0.1", { port });
+    const error = await fetchDigestChallenge({
+      host: "127.0.0.1",
+      port,
+      uri: "/mediation/client",
+      certificate,
+      userAgent: "t",
+    }).catch((err: unknown) => err);
+    expect(isCertificateOutOfDate(error)).toBe(true);
+    expect(isCertificateRejection(error)).toBe(false);
+    expect(requests).toHaveLength(0);
   });
 });
 
-/**
- * The local login replaces a field `tydom-client` does not expose. This runs
- * the real library, so a release that renames the field or stops awaiting it
- * fails here rather than at a user's, as a local address that never connects.
- */
 describe("tydom-client contract", () => {
   const build = () =>
     createTydomClient({

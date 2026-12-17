@@ -50,8 +50,10 @@ import {
   fetchDigestChallenge,
   fetchGatewayCertificate,
   installLocalLogin,
+  isCertificateOutOfDate,
   isCertificateRejection,
   LocalCertificateError,
+  LocalCertificateOutOfDateError,
   pinHost,
   repinHost,
   unpinHost,
@@ -347,10 +349,13 @@ export default class TydomController extends EventEmitter {
     const search = new URLSearchParams({ mac: username, appli: "1" }).toString();
     const uri = `/mediation/client?${search}`;
     const installed = installLocalLogin(client, async (userAgent) => {
-      const { fingerprint } = await this.trustGateway(host);
+      const certificate = await this.trustGateway(host);
       try {
-        return await fetchDigestChallenge({ host, uri, fingerprint, userAgent });
+        return await fetchDigestChallenge({ host, uri, certificate, userAgent });
       } catch (err) {
+        if (isCertificateOutOfDate(err)) {
+          throw new LocalCertificateOutOfDateError(host);
+        }
         throw isCertificateRejection(err) ? this.certificateChanged(host) : err;
       }
     });
@@ -377,10 +382,10 @@ export default class TydomController extends EventEmitter {
     }
     this.trusted.set(host, certificate);
     if (this.pinned.has(host)) {
-      repinHost(host, certificate.fingerprint);
+      repinHost(host, certificate);
     } else {
       this.pinned.add(host);
-      pinHost(host, certificate.fingerprint);
+      pinHost(host, certificate);
     }
     return certificate;
   }

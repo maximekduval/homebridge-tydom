@@ -16,9 +16,9 @@ import tls from "node:tls";
  *   whole Homebridge process, every other plugin and cloud account included.
  *   Here the certificate is read once, remembered, and trusted for that one
  *   address only: anything else presenting itself as the gateway is refused.
- *   The comparison is on the certificate's SHA-256 fingerprint, not on a chain
- *   of trust, so a gateway whose certificate has expired (its dates are those
- *   of the factory, and nobody renews them) is still recognised.
+ *   Node's own verification stays on: the certificate is the only CA, its
+ *   dates are checked, and the host name check is replaced by a comparison of
+ *   its SHA-256 fingerprint (the certificate carries no host name).
  * - The first request of the login, a plain `GET`, is never answered by the
  *   gateway. It does answer the same request when it carries the WebSocket
  *   upgrade headers, with the 401 and the Digest challenge the login is after.
@@ -42,8 +42,9 @@ export type DigestChallenge = {
 };
 
 /**
- * The code a connection fails with when the peer's certificate is not the one
- * pinned for its address. Set before any byte of the request leaves.
+ * The code a connection fails with when the peer's certificate chains to the
+ * pinned one but is not it. Raised by `checkServerIdentity`, before any byte of
+ * the request leaves.
  */
 export const CERTIFICATE_MISMATCH = "TYDOM_CERTIFICATE_MISMATCH";
 
@@ -56,8 +57,27 @@ export class CertificateMismatchError extends Error {
   }
 }
 
+/** TLS error codes that mean "not the certificate we pinned". */
+const CERTIFICATE_REJECTED = new Set([
+  CERTIFICATE_MISMATCH,
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+  "UNABLE_TO_GET_ISSUER_CERT",
+  "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+  "CERT_SIGNATURE_FAILURE",
+]);
+
+/** TLS error codes that mean "the pinned certificate is outside its dates". */
+const CERTIFICATE_OUT_OF_DATE = new Set(["CERT_HAS_EXPIRED", "CERT_NOT_YET_VALID"]);
+
+const codeOf = (err: unknown): unknown => (err as NodeJS.ErrnoException | undefined)?.code;
+
 export const isCertificateRejection = (err: unknown): boolean =>
-  (err as NodeJS.ErrnoException | undefined)?.code === CERTIFICATE_MISMATCH;
+  CERTIFICATE_REJECTED.has(codeOf(err) as string);
+
+export const isCertificateOutOfDate = (err: unknown): boolean =>
+  CERTIFICATE_OUT_OF_DATE.has(codeOf(err) as string);
 
 /**
  * The gateway presented a certificate other than the one trusted for it.
@@ -67,14 +87,31 @@ export const isCertificateRejection = (err: unknown): boolean =>
  * and says how to accept the new one.
  */
 export class LocalCertificateError extends Error {
-  override readonly name = "LocalCertificateError";
-  readonly code = CERTIFICATE_MISMATCH;
+  override readonly name: string = "LocalCertificateError";
   constructor(host: string, forgetHint: string) {
     super(
       `The gateway at ${host} no longer presents the certificate trusted for it. ` +
         `If its firmware was updated or the box was replaced, ${forgetHint}; ` +
         `otherwise something else on your network is answering for it.`,
     );
+  }
+}
+
+/**
+ * The gateway's certificate is past its end date (or before its start date).
+ *
+ * Node refuses it like any other, and the plugin does not override the dates:
+ * the local address cannot be used until the gateway serves a valid one, and
+ * the relay carries on meanwhile.
+ */
+export class LocalCertificateOutOfDateError extends LocalCertificateError {
+  override readonly name: string = "LocalCertificateOutOfDateError";
+  constructor(host: string) {
+    super(host, "");
+    this.message =
+      `The certificate of the gateway at ${host} is outside its validity dates ` +
+      `(check the box's clock and firmware). The local address is not used until ` +
+      `it serves a valid one; the relay is used meanwhile.`;
   }
 }
 
@@ -117,27 +154,30 @@ export const fetchGatewayCertificate = (
   });
 
 /**
- * Refuse `socket` unless the certificate it negotiated has `fingerprint`.
+ * TLS options that hold a connection to `certificate`, and to it alone.
  *
- * Runs ahead of every other `secureConnect` listener. Data written to a TLS
- * socket before its handshake completes is held until after those listeners,
- * so a refused socket is destroyed before the request (and the Digest answer
- * it carries) is sent.
+ * Verification stays on (`rejectUnauthorized`): the certificate is the only
+ * CA, so anything it did not sign is refused, and its dates are checked. The
+ * host name check, which a certificate without host names can never pass, is
+ * replaced by a comparison of the exact certificate's SHA-256 fingerprint.
  */
-const holdToFingerprint = (socket: tls.TLSSocket, host: string, fingerprint: string): void => {
-  socket.prependOnceListener("secureConnect", () => {
-    const der = socket.getPeerCertificate(true)?.raw;
-    if (!der || der.length === 0 || fingerprintOf(der) !== fingerprint) {
-      socket.destroy(new CertificateMismatchError(host));
-    }
-  });
-};
+export const pinnedTlsOptions = (
+  host: string,
+  certificate: PinnedCertificate,
+): Pick<tls.ConnectionOptions, "ca" | "rejectUnauthorized" | "checkServerIdentity"> => ({
+  ca: certificate.pem,
+  rejectUnauthorized: true,
+  checkServerIdentity: (_hostname, peer) =>
+    peer.fingerprint256 === certificate.fingerprint
+      ? undefined
+      : new CertificateMismatchError(host),
+});
 
 /**
  * Addresses whose connections are held to a pinned certificate, and the
  * fingerprint each is held to, with how many controllers asked for it.
  */
-const pinnedHosts = new Map<string, { fingerprint: string; holders: number }>();
+const pinnedHosts = new Map<string, { certificate: PinnedCertificate; holders: number }>();
 let installed = false;
 
 const installTlsHook = (): void => {
@@ -154,19 +194,15 @@ const installTlsHook = (): void => {
     if (!target?.host || !pin) {
       return (original as (...a: unknown[]) => tls.TLSSocket).apply(this, args);
     }
-    // The chain check cannot pass (self-signed, no host name, possibly expired):
-    // the fingerprint below is the check, and it is stricter.
-    target.rejectUnauthorized = false;
-    const socket = (original as (...a: unknown[]) => tls.TLSSocket).apply(this, args);
-    holdToFingerprint(socket, target.host, pin.fingerprint);
-    return socket;
+    Object.assign(target, pinnedTlsOptions(target.host, pin.certificate));
+    return (original as (...a: unknown[]) => tls.TLSSocket).apply(this, args);
   };
   (tls as unknown as { connect: unknown }).connect = pinned;
 };
 
 /**
- * Hold every TLS connection to `host` to the certificate with `fingerprint`,
- * and leave all others alone.
+ * Hold every TLS connection to `host` to `certificate`, and leave all others
+ * alone.
  *
  * `tydom-client` opens its WebSocket itself and passes no TLS options, so the
  * only seam is `tls.connect`. The wrapper, installed once for the process, only
@@ -174,22 +210,22 @@ const installTlsHook = (): void => {
  * matched by an `unpinHost`: two controllers pointed at the same gateway do not
  * unpin it for each other.
  */
-export const pinHost = (host: string, fingerprint: string): void => {
+export const pinHost = (host: string, certificate: PinnedCertificate): void => {
   const current = pinnedHosts.get(host);
-  pinnedHosts.set(host, { fingerprint, holders: (current?.holders ?? 0) + 1 });
+  pinnedHosts.set(host, { certificate, holders: (current?.holders ?? 0) + 1 });
   installTlsHook();
 };
 
 /**
- * Point an existing pin at another fingerprint without taking a new hold, for
+ * Point an existing pin at another certificate without taking a new hold, for
  * a controller that re-reads the certificate of an address it already pinned.
  */
-export const repinHost = (host: string, fingerprint: string): void => {
+export const repinHost = (host: string, certificate: PinnedCertificate): void => {
   const current = pinnedHosts.get(host);
   if (current) {
-    current.fingerprint = fingerprint;
+    current.certificate = certificate;
   } else {
-    pinHost(host, fingerprint);
+    pinHost(host, certificate);
   }
 };
 
@@ -284,20 +320,20 @@ export const parseDigestChallenge = (header: string, uri: string): DigestChallen
  *
  * A request carrying the WebSocket upgrade headers and no credentials, which
  * the gateway refuses with the challenge. Nothing secret is sent. The request is
- * held to `fingerprint`, so a stand-in for the gateway is turned away here, and
+ * held to `certificate`, so a stand-in for the gateway is turned away here, and
  * the caller can report it for what it is.
  */
 export const fetchDigestChallenge = ({
   host,
   uri,
-  fingerprint,
+  certificate,
   userAgent,
   port = 443,
   timeoutMs = 10_000,
 }: {
   host: string;
   uri: string;
-  fingerprint: string;
+  certificate: PinnedCertificate;
   userAgent: string;
   port?: number;
   timeoutMs?: number;
@@ -310,8 +346,7 @@ export const fetchDigestChallenge = ({
       method: "GET",
       agent: false,
       timeout: timeoutMs,
-      // Checked by fingerprint as soon as the socket exists, see below.
-      rejectUnauthorized: false,
+      ...pinnedTlsOptions(host, certificate),
       headers: {
         Connection: "Upgrade",
         Upgrade: "websocket",
@@ -319,9 +354,6 @@ export const fetchDigestChallenge = ({
         "Sec-WebSocket-Key": randomBytes(16).toString("base64"),
         "User-Agent": userAgent,
       },
-    });
-    request.on("socket", (socket) => {
-      holdToFingerprint(socket as tls.TLSSocket, host, fingerprint);
     });
     request.on("response", (response) => {
       response.resume();
